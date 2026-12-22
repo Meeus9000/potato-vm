@@ -1,0 +1,10 @@
+/target/
+
+# VM files never belong in the repository
+*.qcow2
+*.img
+*.iso
+*.dmg
+*.fd
+*.partial
+potato.toml
