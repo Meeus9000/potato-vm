@@ -44,7 +44,6 @@ A small terminal app, written in Rust, that runs a macOS virtual machine on Wind
 
 - Windows 10 or 11 on a 64-bit Intel or AMD PC
 - Virtualization turned on in the BIOS, and **Windows Hypervisor Platform** turned on in Windows Features
-- [Rust](https://rustup.rs) 1.88 or newer, to build the app
 - About 60 GB of free space and an internet connection to install macOS, or your own macOS disk image in qcow2 or raw format
 
 For graphics acceleration, which is on by default:
@@ -56,16 +55,19 @@ Without it, macOS is slow, and you need [QEMU for Windows](https://www.qemu.org/
 
 ## Get started
 
-Run this in the project folder:
+Open PowerShell and run this:
 
 ```powershell
-cargo install --path crates/potato-cli
-potato
+irm https://raw.githubusercontent.com/Meeus9000/potato-vm/main/install.ps1 | iex
 ```
 
-Then choose **Install, wipe or uninstall** and **Install macOS**. Potato VM downloads and sets up everything it needs, and starts Apple's installer.
+It downloads the [latest release](https://github.com/Meeus9000/potato-vm/releases/latest) into your user folder, without administrator rights. Run it again to update. You can read [the script](install.ps1) first.
+
+Then type `potato` to open the menu. Choose **Install, wipe or uninstall** and **Install macOS**. Potato VM downloads and sets up everything it needs, and starts Apple's installer.
 
 To use a macOS disk that you already have, run `potato import path\to\macos.qcow2` instead.
+
+To build the app yourself instead, install [Rust](https://rustup.rs) 1.88 or newer with Microsoft's C++ build tools, and run `cargo install --path crates/potato-cli` in the project folder.
 
 See [docs/configuration.md](docs/configuration.md) for commands, settings and file locations.
 

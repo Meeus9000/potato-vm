@@ -1,0 +1,37 @@
+name: Release
+
+# Push a tag such as v0.1.0 to publish a version. install.ps1 downloads the
+# latest one.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Collect the files
+        run: |
+          $version = (& target/release/potato.exe --version).Split(' ')[1]
+          if ("v$version" -ne $env:TAG) { throw "The tag is $env:TAG, but Cargo.toml says $version" }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/potato.exe dist
+          $hash = (Get-FileHash dist/potato.exe -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/dist/potato.exe.sha256", "$hash  potato.exe`n")
+      - run: gh release create $env:TAG dist/potato.exe dist/potato.exe.sha256 --title "Potato VM $env:TAG" --generate-notes
+      - name: Install it like a user
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          potato --version
+          if ("v" + (potato --version).Split(' ')[1] -ne $env:TAG) { throw 'This is another version' }

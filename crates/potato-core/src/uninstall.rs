@@ -114,29 +114,47 @@ pub fn delete_program() -> Result<()> {
     delete_later(&std::env::current_exe()?)
 }
 
+/// The names that `install.ps1` gives the program and the one it replaced.
+const PROGRAMS: [&str; 2] = ["potato.exe", "potato.old.exe"];
+
+/// Whether the folder is only for this program, as `install.ps1` makes it.
+fn is_own_folder(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| PROGRAMS.iter().any(|name| entry.file_name() == *name))
+        })
+    })
+}
+
 /// Windows cannot delete a program that runs, so its command line waits for the
 /// end, for up to two minutes.
 #[cfg(windows)]
 fn delete_later(program: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let system = PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot is not set")?)
         .join("System32");
     let mut command = Command::new(system.join("cmd.exe"));
+    let folder = program.parent().unwrap_or(program);
     // Cargo keeps a list of the programs that it installed.
-    let root = program.parent().and_then(Path::parent);
-    let cargo = root.filter(|root| {
+    let cargo = folder.parent().filter(|root| {
         fs::read_to_string(root.join(".crates.toml")).is_ok_and(|list| list.contains("potato-cli "))
     });
-    let mut uninstall = "";
+    let (mut uninstall, mut clean_up) = ("", "");
     if let Some(root) = cargo {
         command.env("POTATO_ROOT", root);
         uninstall = r#"& cargo uninstall --root "%POTATO_ROOT%" potato-cli >nul 2>nul "#;
+    } else if is_own_folder(folder) {
+        remove_from_path(folder, &system);
+        command
+            .env("POTATO_FOLDER", folder)
+            .env("POTATO_OLD", folder.join(PROGRAMS[1]));
+        // This deletes the folder only if it is empty.
+        clean_up = r#" & del /f /q "%POTATO_OLD%" >nul 2>nul & rmdir "%POTATO_FOLDER%" >nul 2>nul"#;
     }
     // The paths are in variables, so no character in them can end the quotes.
     command
         .raw_arg(format!(
-            r#"/d /v:off /s /c "for /l %i in (1,1,120) do @if exist "%POTATO_PROGRAM%" (ping -n 2 127.0.0.1 >nul {uninstall}& del /f /q "%POTATO_PROGRAM%" >nul 2>nul)""#
+            r#"/d /v:off /s /c "(for /l %i in (1,1,120) do @if exist "%POTATO_PROGRAM%" (ping -n 2 127.0.0.1 >nul {uninstall}& del /f /q "%POTATO_PROGRAM%" >nul 2>nul)){clean_up}""#
         ))
         .env("POTATO_PROGRAM", program)
         .env("NoDefaultCurrentDirectoryInExePath", "1")
@@ -148,6 +166,36 @@ fn delete_later(program: &Path) -> Result<()> {
         .spawn()
         .with_context(|| format!("cannot delete {}", program.display()))?;
     Ok(())
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Takes a folder out of the user's PATH, where `install.ps1` put it. An entry
+/// that stays does no harm, so this does not report errors.
+#[cfg(windows)]
+fn remove_from_path(folder: &Path, system: &Path) {
+    use std::os::windows::process::CommandExt;
+    // Entries such as %USERPROFILE%\bin stay as they are. The last line tells
+    // other programs that PATH changed.
+    const SCRIPT: &str = r"
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+$path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+$left = @($path -split ';' | Where-Object {
+    [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ne $env:POTATO_FOLDER
+}) -join ';'
+if ($left -ne $path) {
+    $key.SetValue('Path', $left, $key.GetValueKind('Path'))
+    [Environment]::SetEnvironmentVariable('POTATO_VM_INSTALLER', $null, 'User')
+}";
+    let _ = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("POTATO_FOLDER", folder)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(not(windows))]
@@ -243,6 +291,17 @@ mod tests {
         assert!(made.status.success());
         assert!(delete_files(&vm).unwrap().is_empty());
         assert!(other.join("file").exists());
+    }
+
+    #[test]
+    fn knows_a_folder_that_is_only_for_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in PROGRAMS {
+            fs::write(dir.path().join(name), "program").unwrap();
+            assert!(is_own_folder(dir.path()));
+        }
+        fs::write(dir.path().join("other.exe"), "other").unwrap();
+        assert!(!is_own_folder(dir.path()));
     }
 
     #[test]

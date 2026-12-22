@@ -1,5 +1,19 @@
 # Configuration
 
+## Install and update Potato VM
+
+This installs the latest release, or updates to it. Run it in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Meeus9000/potato-vm/main/install.ps1 | iex
+```
+
+In Command Prompt, use `powershell -c "irm https://raw.githubusercontent.com/Meeus9000/potato-vm/main/install.ps1 | iex"`, and open a new window afterwards.
+
+The program goes to `%LOCALAPPDATA%\Programs\PotatoVM`, and that folder is added to your `PATH`. To use another folder, set `$env:POTATO_INSTALL_DIR` first. An update keeps macOS and your settings. If the menu is open or macOS runs, the old version goes on until you close them.
+
+The program is not signed, so some antivirus programs may warn about it.
+
 ## Data folder
 
 Potato VM keeps its files in `PotatoVM` inside your user folder. Set `POTATO_VM_HOME` or pass `--home` to use another folder. Choose a folder that is not synced to the cloud, and an SSD if you can.
@@ -106,7 +120,7 @@ When there is a macOS disk, the same menu entry shows **Already installed** and 
 - **Uninstall macOS** deletes macOS with everything in it. Your settings, the bootloader and the graphics files stay, so you can install macOS again. `potato uninstall --yes` does the same.
 - **Uninstall macOS and Potato VM** also deletes the settings, the downloaded files and the `potato` program, and closes the menu. The program goes away a few seconds later; close other windows of Potato VM first. It is also there when macOS is not installed. `potato uninstall --everything --yes` does the same.
 
-The last one deletes only what Potato VM made. The shared folder stays if there are files in it, and so does everything else that you put into the data folder. Rust, a QEMU that you installed yourself and the project folder stay too.
+The last one deletes only what Potato VM made. The shared folder stays if there are files in it, and so does everything else that you put into the data folder. If the installation script put the program on this PC, its folder and its entry in `PATH` go away too. Rust, a QEMU that you installed yourself and the project folder stay too.
 
 None of this can be undone. Sign out of your Apple Account in macOS first if you used one. Wiping needs OpenCore as a folder, and does not work when the macOS disk is encrypted with FileVault. The deleted files are gone for macOS, but the disk file on this PC does not shrink, and special tools might still find parts of them in it. Uninstall macOS to remove the file itself.
 
