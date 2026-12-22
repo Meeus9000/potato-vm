@@ -2,26 +2,11 @@
 
 A small terminal app, written in Rust, that runs a macOS virtual machine on Windows.
 
+![macOS Tahoe in a Potato VM window, with About This Mac open](docs/images/macos.webp)
+
 > **Early development.** It is meant for any 64-bit Intel or AMD PC, but has only been tested with macOS Tahoe 26 on Windows 11 with an AMD processor and an NVIDIA GPU. Reports from other PCs are welcome.
 
-```text
-┌ Potato VM ───────────────────────────────────┐
-│● Stopped                                     │
-│8192 MB memory   4 cores                      │
-└──────────────────────────────────────────────┘
-┌ Menu ────────────────────────────────────────┐
-│> Start                                       │
-│  Shut down                                   │
-│  Force stop                                  │
-│  Full screen                                 │
-│  Snapshots                                   │
-│  Settings                                    │
-│  Install, wipe or uninstall                  │
-│  Check setup                                 │
-│  View log                                    │
-└──────────────────────────────────────────────┘
-↑↓ move   Enter select   Q quit
-```
+![The Potato VM menu in a terminal](docs/images/menu.png)
 
 ## Features
 
