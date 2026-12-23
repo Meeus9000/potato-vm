@@ -120,6 +120,26 @@ potato opencore --opencore OpenCore-RELEASE.zip --lilu Lilu-RELEASE.zip --virtua
 potato graphics install reims-vgpu-windows-x86_64.zip
 ```
 
+## Live stats
+
+The panel next to the menu shows what macOS uses of this PC, once a second. It needs a terminal that is at least 76 characters wide and 20 lines high.
+
+- **CPU** is the share of all processor cores of this PC, as in Task Manager. The graph turns yellow at 50% and red at 80%.
+- **Memory** is the part of this PC's memory that the VM takes. It soon reaches the amount in your settings, because macOS uses free memory to be faster, and goes a little above it, because the graphics card needs some too. Windows gets it back when macOS shuts down.
+- **Read** and **Write** show how fast the VM reads and writes files on this PC.
+
+## Free up space
+
+The disk file grows when macOS writes, but it keeps its size when you delete something in macOS. To make it smaller:
+
+1. In macOS, empty the Trash, then shut macOS down.
+2. Choose **Free up space** in the menu. It shows how much of the file is empty, and asks before it starts.
+3. When it is done, it shows how much it freed. `potato free-space` does the same.
+
+Your files in macOS stay. Potato VM copies the disk without the empty parts, checks that macOS finds the same data in the copy, and only then replaces the old file. Until then, both files are there, so the drive needs enough free space for the smaller one. If something goes wrong, the old file stays as it was. macOS cannot start in the meantime.
+
+Delete your snapshots first, because they would be lost. Only qcow2 disks can be made smaller.
+
 ## Uninstall
 
 When there is a macOS disk, the same menu entry shows **Already installed** and offers this:
@@ -130,7 +150,7 @@ When there is a macOS disk, the same menu entry shows **Already installed** and 
 
 The last one deletes only what Potato VM made. The shared folder stays if there are files in it, and so does everything else that you put into the data folder. If the installation script put the program on this PC, its folder and its entry in `PATH` go away too. Rust, a QEMU that you installed yourself and the project folder stay too.
 
-None of this can be undone. Sign out of your Apple Account in macOS first if you used one. Wiping needs OpenCore as a folder, and does not work when the macOS disk is encrypted with FileVault. The deleted files are gone for macOS, but the disk file on this PC does not shrink, and special tools might still find parts of them in it. Uninstall macOS to remove the file itself.
+None of this can be undone. Sign out of your Apple Account in macOS first if you used one. Wiping needs OpenCore as a folder, and does not work when the macOS disk is encrypted with FileVault. The deleted files are gone for macOS, but the disk file on this PC only shrinks when you [free up space](#free-up-space), and special tools might still find parts of them in it. Uninstall macOS to remove the file itself.
 
 ## Skip Apple's setup
 
@@ -271,6 +291,7 @@ All ports accept connections only from the same PC. Any program running on that 
 | `potato usb give <number>` | Give a USB device to macOS |
 | `potato usb return <number>` | Give it back to Windows |
 | `potato status` | Show whether the VM is running |
+| `potato free-space` | Make the macOS disk file smaller |
 | `potato snapshot list` | List snapshots |
 | `potato snapshot create <name>` | Create a snapshot |
 | `potato snapshot restore <name> --yes` | Go back to a snapshot |

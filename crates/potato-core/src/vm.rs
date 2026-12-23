@@ -23,7 +23,7 @@ use crate::{
     qemu::{self, Files, Installer, Qemu},
     qmp::Qmp,
     sharing::{self, Switches},
-    temporary, usb,
+    space, temporary, usb,
     window::{Close, Window},
 };
 
@@ -462,7 +462,7 @@ impl Vm {
     }
 
     /// The number of the QEMU process.
-    fn process(&self) -> Option<u32> {
+    pub(crate) fn process(&self) -> Option<u32> {
         let text = fs::read_to_string(self.process_file()).ok()?;
         text.trim().parse().ok()
     }
@@ -548,8 +548,7 @@ impl Vm {
             fs::create_dir_all(parent)?;
         }
         // A copy that is cut short must not look like a finished disk.
-        let mut partial = target.clone().into_os_string();
-        partial.push(".partial");
+        let partial = space::partial(&target);
         let result = fs::copy(source, &partial).and_then(|_| fs::rename(&partial, &target));
         if let Err(error) = result {
             let _ = fs::remove_file(&partial);

@@ -15,7 +15,9 @@ A small terminal app, written in Rust, that runs a macOS virtual machine on Wind
 - Skip Apple's setup and start with a ready user, if you like
 - Start, shut down and force stop the VM from a menu or with commands
 - Check QEMU, acceleration, memory, disks and free space before starting
+- See live how much of your processor, memory and disk macOS uses
 - Create, restore and delete disk snapshots
+- Give the space that macOS no longer uses back to your PC
 - Refuse to start or copy a disk that another program is using
 - Build the OpenCore bootloader folder, with the fixes that AMD processors need
 - Use your GPU to speed up macOS, through [reims-vgpu](https://github.com/steelbrain/reims-vgpu)

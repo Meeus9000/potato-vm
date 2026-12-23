@@ -1,5 +1,6 @@
 //! `potato`: run a macOS virtual machine from the terminal.
 
+mod live;
 mod tui;
 
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use clap::{Parser, Subcommand};
 use potato_core::{
     Status, Vm,
     check::{self, Level},
-    components, config, graphics, install, opencore, snapshot, temporary, uninstall,
+    components, config, graphics, install, opencore, snapshot, space, temporary, uninstall,
     update::{self, Version},
     usb, vm, wipe,
 };
@@ -102,6 +103,8 @@ enum Action {
     UsbDriver { direction: String, device: String },
     /// Show whether the VM is running
     Status,
+    /// Make the macOS disk file smaller, without its empty parts
+    FreeSpace,
     /// Manage disk snapshots
     #[command(subcommand)]
     Snapshot(SnapshotAction),
@@ -204,6 +207,8 @@ fn start(vm: &Vm) -> Result<String> {
 /// USB devices for the user to choose from: those that are plugged in, and those
 /// of macOS that are not.
 fn usb_devices(vm: &Vm) -> Result<Vec<UsbDevice>> {
+    // A temporary Mac gets no USB devices.
+    let waiting = temporary::running(vm).is_some();
     let mut devices: Vec<_> = usb::devices()?
         .into_iter()
         .map(|device| UsbDevice {
@@ -219,6 +224,7 @@ fn usb_devices(vm: &Vm) -> Result<Vec<UsbDevice>> {
             name: device.name,
             id: device.id,
             bluetooth: device.bluetooth,
+            waiting,
         })
         .collect();
     for id in &vm.config.usb_devices {
@@ -229,6 +235,7 @@ fn usb_devices(vm: &Vm) -> Result<Vec<UsbDevice>> {
                 name: format!("Not plugged in, {vendor:04x}:{product:04x}"),
                 place: Place::MacOs,
                 bluetooth: false,
+                waiting,
             });
         }
     }
@@ -240,6 +247,8 @@ struct UsbDevice {
     name: String,
     place: Place,
     bluetooth: bool,
+    /// Another macOS runs, so the user's own one cannot use it now.
+    waiting: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +271,7 @@ impl UsbDevice {
     fn place(&self) -> &'static str {
         match self.place {
             Place::Windows => "in Windows",
+            Place::MacOs if self.waiting => "waits for your own macOS",
             Place::MacOs => "in macOS",
             Place::Free => "ready for macOS",
             Place::Input => "keyboard or mouse, stays in Windows",
@@ -492,6 +502,7 @@ fn run(vm: &mut Vm, action: Action) -> Result<()> {
         },
         Action::Update | Action::UsbDriver { .. } => unreachable!("main handles it"),
         Action::Status => println!("{}", vm.status()?),
+        Action::FreeSpace => println!("{}", space::free_up(vm, &print)?),
         Action::Snapshot(action) => run_snapshot(vm, action)?,
         Action::Logs { lines } => println!(
             "{}",

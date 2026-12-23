@@ -3,19 +3,25 @@
 use std::path::Path;
 
 /// Physical memory that is free right now, in MB.
-#[cfg(windows)]
 pub fn free_memory_mb() -> Option<u64> {
+    memory().map(|(free, _)| free / (1024 * 1024))
+}
+
+/// Free and total physical memory, in bytes.
+#[cfg(windows)]
+pub fn memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: the struct is plain data, and dwLength is set as the API requires.
     unsafe {
         let mut status: MEMORYSTATUSEX = std::mem::zeroed();
         status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullAvailPhys / (1024 * 1024))
+        (GlobalMemoryStatusEx(&mut status) != 0)
+            .then_some((status.ullAvailPhys, status.ullTotalPhys))
     }
 }
 
 #[cfg(not(windows))]
-pub fn free_memory_mb() -> Option<u64> {
+pub fn memory() -> Option<(u64, u64)> {
     None
 }
 

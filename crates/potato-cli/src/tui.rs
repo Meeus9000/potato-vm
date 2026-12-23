@@ -9,7 +9,10 @@ use std::{
     time::Duration,
 };
 
-use crate::{Place, UsbDevice};
+use crate::{
+    Place, UsbDevice,
+    live::{self, Live},
+};
 use anyhow::Result;
 use potato_core::{
     Status, Vm,
@@ -18,6 +21,8 @@ use potato_core::{
     graphics::{BASIC, REIMS_VGPU},
     install, sharing,
     snapshot::{self, Snapshot},
+    space,
+    stats::{Monitor, Stats},
     temporary, uninstall,
     update::{self, Version},
     wipe,
@@ -31,13 +36,14 @@ use ratatui::{
     widgets::{Block, Clear, List, ListState, Paragraph, Wrap},
 };
 
-const MENU: [&str; 11] = [
+const MENU: [&str; 12] = [
     "Start",
     "Shut down",
     "Force stop",
     "Full screen",
     "USB devices",
     "Snapshots",
+    "Free up space",
     "Settings",
     "Install, wipe or uninstall",
     "Check setup",
@@ -217,6 +223,9 @@ enum Task {
         device: String,
         to_macos: bool,
     },
+    /// Asks before `FreeSpace`, if there is anything to free.
+    MeasureSpace,
+    FreeSpace,
     ListSnapshots,
     CreateSnapshot(String),
     RestoreSnapshot(String),
@@ -227,10 +236,13 @@ enum Task {
 
 enum Update {
     Status(Result<Status, String>),
+    Stats(Stats),
     /// The devices to show, and those that the settings name now.
     Usb(Vec<UsbDevice>, Vec<String>),
     Snapshots(Vec<Snapshot>),
     Checks(Vec<Check>),
+    /// Asks whether to start a task.
+    Question(String, Task),
     /// What a long task does now.
     Progress(String),
     /// Potato VM is gone, with a message to show after the menu closes.
@@ -253,6 +265,7 @@ struct App {
     screen: Screen,
     selected: ListState,
     status: Result<Status, String>,
+    live: Live,
     usb: Vec<UsbDevice>,
     snapshots: Vec<Snapshot>,
     checks: Vec<Check>,
@@ -262,7 +275,8 @@ struct App {
     busy: bool,
     /// A USB device changes its driver. Closing the menu now would leave it in
     /// between.
-    moving_usb: bool,
+    /// Why the menu cannot close now.
+    wait: Option<&'static str>,
     quit: bool,
     /// What to print after the menu closes.
     farewell: Option<String>,
@@ -277,6 +291,7 @@ pub fn run(vm: Vm) -> io::Result<()> {
     watch_status(vm.clone(), sender.clone());
     update::delete_old();
     temporary::clean_up(&vm);
+    space::clean_up(&vm);
     if vm.config.check_updates {
         look_for_updates(sender.clone());
     }
@@ -309,9 +324,15 @@ fn look_for_updates(sender: Sender<Update>) {
 
 fn watch_status(vm: Vm, sender: Sender<Update>) {
     thread::spawn(move || {
+        let mut monitor = Monitor::default();
         loop {
             let status = vm.status().map_err(|error| format!("{error:#}"));
-            if sender.send(Update::Status(status)).is_err() {
+            let on = status.as_ref().is_ok_and(|it| *it != Status::Stopped);
+            let _ = sender.send(Update::Status(status));
+            if sender
+                .send(Update::Stats(monitor.measure(&vm, on)))
+                .is_err()
+            {
                 return;
             }
             thread::sleep(Duration::from_secs(1));
@@ -326,6 +347,7 @@ impl App {
             screen: Screen::Menu,
             selected: ListState::default().with_selected(Some(0)),
             status: Ok(Status::Stopped),
+            live: Live::default(),
             usb: Vec::new(),
             snapshots: Vec::new(),
             checks: Vec::new(),
@@ -333,7 +355,7 @@ impl App {
             dialog: None,
             message: Ok(String::new()),
             busy: false,
-            moving_usb: false,
+            wait: None,
             quit: false,
             farewell: None,
             new_version: None,
@@ -375,6 +397,7 @@ impl App {
                 }
                 self.status = status;
             }
+            Update::Stats(stats) => self.live.add(stats),
             Update::Usb(devices, known) => {
                 self.usb = devices;
                 self.vm.config.usb_devices = known;
@@ -390,6 +413,9 @@ impl App {
                 }
             }
             Update::Checks(checks) => self.checks = checks,
+            Update::Question(question, task) => {
+                self.dialog = Some(Dialog::Confirm { question, task });
+            }
             Update::Progress(text) => self.message = Ok(text),
             Update::Uninstalled(text) => {
                 self.farewell = Some(text);
@@ -402,7 +428,7 @@ impl App {
             }
             Update::Done(message) => {
                 self.busy = false;
-                self.moving_usb = false;
+                self.wait = None;
                 self.message = message;
             }
         }
@@ -413,7 +439,13 @@ impl App {
             return;
         }
         self.busy = true;
-        self.moving_usb = matches!(task, Task::MoveUsb { .. });
+        self.wait = match task {
+            Task::MoveUsb { .. } => {
+                Some("Wait until the USB device has moved, and answer Windows' question.")
+            }
+            Task::FreeSpace => Some("Wait until the space is free. Your macOS disk is safe."),
+            _ => None,
+        };
         self.message = Ok("Working...".into());
         let (vm, sender) = (self.vm.clone(), self.sender.clone());
         thread::spawn(move || {
@@ -447,9 +479,8 @@ impl App {
     }
 
     fn close(&mut self) {
-        if self.moving_usb {
-            self.message =
-                Ok("Wait until the USB device has moved, and answer Windows' question.".into());
+        if let Some(reason) = self.wait {
+            self.message = Ok(reason.into());
         } else {
             self.quit = true;
         }
@@ -505,19 +536,20 @@ impl App {
                 self.snapshots.clear();
                 self.spawn(Task::ListSnapshots);
             }
-            Some(6) => self.open(Screen::Settings),
-            Some(7) => self.open(Screen::MacOs),
-            Some(8) => {
+            Some(6) => self.spawn(Task::MeasureSpace),
+            Some(7) => self.open(Screen::Settings),
+            Some(8) => self.open(Screen::MacOs),
+            Some(9) => {
                 self.open(Screen::Checks);
                 self.checks.clear();
                 self.spawn(Task::Check);
             }
-            Some(9) => {
+            Some(10) => {
                 self.open(Screen::Log);
                 let temporary = temporary::running(&self.vm);
                 self.log = temporary.as_ref().unwrap_or(&self.vm).log_tail(200);
             }
-            Some(10) => self.spawn(Task::Update),
+            Some(11) => self.spawn(Task::Update),
             _ => {}
         }
     }
@@ -756,7 +788,11 @@ impl App {
         match self.screen {
             Screen::Menu => {
                 let items = MENU.map(|item| self.menu_line(item)).into();
-                self.draw_list(frame, body, "Menu", items);
+                let (menu, live) = live::areas(body);
+                self.draw_list(frame, menu, "Menu", items);
+                if let Some(area) = live {
+                    self.live.draw(frame, area);
+                }
             }
             Screen::Usb => {
                 let items = self
@@ -1001,6 +1037,20 @@ fn perform(vm: &Vm, task: Task, sender: &Sender<Update>) -> Result<String> {
             let listed = list_usb(vm, sender);
             return result.and_then(|text| listed.map(|()| text));
         }
+        Task::MeasureSpace => {
+            let space = space::measure(vm)?;
+            if !space.is_worth_it() {
+                return Ok(space.nothing());
+            }
+            let question = format!("{} Free it up?", space.question());
+            let _ = sender.send(Update::Question(question, Task::FreeSpace));
+            return Ok(String::new());
+        }
+        Task::FreeSpace => {
+            return space::free_up(vm, &|text| {
+                let _ = sender.send(Update::Progress(text));
+            });
+        }
         Task::ListSnapshots => String::new(),
         Task::CreateSnapshot(name) => {
             snapshot::create(vm, &name)?;
@@ -1105,7 +1155,7 @@ mod tests {
             ("Already installed", "DELETES"),
         ] {
             app.open(Screen::Menu);
-            app.selected.select(Some(7));
+            app.selected.select(Some(8));
             app.key(KeyCode::Enter);
             let text = screen(&mut app);
             assert!(text.contains(title) && text.contains("Cancel"), "{text}");
@@ -1130,6 +1180,25 @@ mod tests {
     }
 
     #[test]
+    fn freeing_space_asks_first_and_keeps_the_menu_open() {
+        let mut app = app(std::path::Path::new("data"));
+        app.selected.select(Some(6));
+        assert!(screen(&mut app).contains("> Free up space"));
+        app.apply(Update::Question("Free it up?".into(), Task::FreeSpace));
+        assert!(screen(&mut app).contains("Free it up?"));
+        app.key(KeyCode::Char('n'));
+        assert!(app.dialog.is_none() && !app.busy);
+
+        app.spawn(Task::FreeSpace);
+        app.key(KeyCode::Char('q'));
+        assert!(!app.quit && screen(&mut app).contains("Your macOS disk is safe"));
+        app.apply(Update::Done(Ok("Freed up 12.5 GB!".into())));
+        assert!(screen(&mut app).contains("Freed up 12.5 GB!"));
+        app.key(KeyCode::Char('q'));
+        assert!(app.quit);
+    }
+
+    #[test]
     fn uninstalling_everything_closes_the_menu() {
         let mut app = app(std::path::Path::new("data"));
         app.busy = true;
@@ -1149,6 +1218,7 @@ mod tests {
             name: name.into(),
             place,
             bluetooth: name == "Adapter",
+            waiting: name == "Phone",
         };
         app.apply(Update::Usb(
             vec![
@@ -1177,7 +1247,7 @@ mod tests {
             app.key(KeyCode::Char('n'));
             assert!(!app.busy);
         }
-        app.moving_usb = true;
+        app.wait = Some("Wait until it is done.");
         app.key(KeyCode::Char('q'));
         assert!(!app.quit && screen(&mut app).contains("Wait until"));
         app.apply(Update::Done(Ok(String::new())));

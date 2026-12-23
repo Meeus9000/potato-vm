@@ -18,6 +18,8 @@ mod recovery;
 mod screen;
 pub mod sharing;
 pub mod snapshot;
+pub mod space;
+pub mod stats;
 pub mod temporary;
 pub mod uninstall;
 pub mod update;

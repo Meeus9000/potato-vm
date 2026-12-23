@@ -9,7 +9,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    Config, Status, Vm, components, config, graphics, install, temporary, update, vm::in_use,
+    Config, Status, Vm, components, config, graphics, install, space::partial, temporary, update,
+    vm::in_use,
 };
 
 pub const WARNING: &str = "This DELETES macOS with everything in it, all snapshots and \
@@ -87,12 +88,6 @@ pub fn done(left: &[PathBuf]) -> String {
         );
     }
     text
-}
-
-fn partial(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".partial");
-    name.into()
 }
 
 /// Whether the path is below the folder, by its name alone.
