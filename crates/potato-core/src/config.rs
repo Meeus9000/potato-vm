@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{graphics, network};
+use crate::{graphics, network, usb};
 
 pub const FILE_NAME: &str = "potato.toml";
 pub const HOME_VAR: &str = "POTATO_VM_HOME";
@@ -32,6 +32,9 @@ pub const RESOLUTIONS: [&str; 11] = [
 
 /// The most that reims-vgpu can show.
 pub const MAX_DISPLAYS: u32 = 4;
+/// The USB ports of the VM, minus those of the keyboard and the tablet, and one
+/// that QEMU turns into a slow hub when more devices need it.
+pub const MAX_USB_DEVICES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -69,6 +72,12 @@ pub struct Config {
     pub sound: bool,
     /// Let macOS record with the microphone of this PC. Needs `sound`.
     pub microphone: bool,
+    /// Windows instance IDs of the USB devices that macOS uses, such as
+    /// `USB\VID_0781&PID_5583\4C530001`. QEMU finds a device by its model, so
+    /// there can be only one of each.
+    pub usb_devices: Vec<String>,
+    /// Ask GitHub for a newer Potato VM when the menu opens.
+    pub check_updates: bool,
     /// QEMU window type, such as `sdl` or `gtk`.
     pub display: String,
     /// macOS disk image (qcow2 or raw).
@@ -107,8 +116,10 @@ impl Default for Config {
             shared_folder: false,
             shared_folder_path: "Shared".into(),
             shared_clipboard: false,
+            usb_devices: Vec::new(),
             sound: true,
             microphone: false,
+            check_updates: true,
             display: "sdl".into(),
             disk: "macos.qcow2".into(),
             opencore: "opencore".into(),
@@ -178,6 +189,26 @@ impl Config {
         if self.ssh_port == Some(self.control_port) {
             bail!("ssh_port and control_port must be different");
         }
+        self.validate_usb_devices()
+    }
+
+    fn validate_usb_devices(&self) -> Result<()> {
+        if self.usb_devices.len() > MAX_USB_DEVICES {
+            bail!("macOS can use at most {MAX_USB_DEVICES} USB devices");
+        }
+        let mut models = Vec::new();
+        for id in &self.usb_devices {
+            // For QEMU, zero means any number, so it could take the keyboard.
+            let Some(model) =
+                usb::model(id).filter(|(vendor, product)| *vendor != 0 && *product != 0)
+            else {
+                bail!("usb_devices has an entry that macOS cannot use: {id}");
+            };
+            if models.contains(&model) {
+                bail!("macOS can use only one USB device of the same model: {id}");
+            }
+            models.push(model);
+        }
         Ok(())
     }
 }
@@ -201,6 +232,7 @@ mod tests {
         let config = Config {
             memory_mb: 6144,
             ssh_port: Some(2222),
+            usb_devices: vec![r"USB\VID_FFFF&PID_FFFE\5&1&0&3".into()],
             ..Config::default()
         };
         config.save(dir.path()).unwrap();
@@ -226,9 +258,26 @@ mod tests {
             "resolution = '1000x1000'",
             "displays = 0",
             "displays = 5",
+            "usb_devices = ['keyboard']",
+            r"usb_devices = ['USB\VID_FFFF&PID_FFFE&MI_00\1']",
+            r"usb_devices = ['USB\VID_0000&PID_FFFE\1']",
+            r"usb_devices = ['USB\VID_FFFF&PID_0000\1']",
+            r"usb_devices = ['USB\VID_FFFF&PID_FFFE\1', 'USB\VID_FFFF&PID_FFFE\2']",
         ] {
             fs::write(dir.path().join(FILE_NAME), text).unwrap();
             assert!(Config::load(dir.path()).is_err(), "accepted: {text}");
         }
+    }
+
+    #[test]
+    fn limits_the_usb_devices() {
+        let mut config = Config::default();
+        for product in 1..=MAX_USB_DEVICES {
+            let id = format!(r"USB\VID_FFFF&PID_{product:04X}\1");
+            config.usb_devices.push(id);
+        }
+        config.validate().unwrap();
+        config.usb_devices.push(r"USB\VID_FFFF&PID_FFFE\1".into());
+        assert!(config.validate().is_err());
     }
 }

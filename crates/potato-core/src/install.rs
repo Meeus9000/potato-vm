@@ -195,7 +195,9 @@ rmdir /tmp/potato
 pub(crate) fn run_script(vm: &Vm, progress: &dyn Fn(String)) -> Result<()> {
     let deadline = Instant::now() + START_TIMEOUT;
     thread::sleep(RECOVERY_STARTS);
-    progress("Starting the script; leave the macOS window alone for now".into());
+    progress(
+        "Starting the script; do not touch the macOS window, it does everything by itself".into(),
+    );
     // Recovery writes a little to an installed macOS by itself.
     let before = written(vm, "macos")?;
     while Instant::now() < deadline {

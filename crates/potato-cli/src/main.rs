@@ -2,14 +2,16 @@
 
 mod tui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use potato_core::{
-    Vm,
+    Status, Vm,
     check::{self, Level},
-    components, config, graphics, install, opencore, snapshot, uninstall, vm, wipe,
+    components, config, graphics, install, opencore, snapshot, temporary, uninstall,
+    update::{self, Version},
+    usb, vm, wipe,
 };
 
 #[derive(Parser)]
@@ -74,8 +76,16 @@ enum Action {
     Graphics(GraphicsAction),
     /// Check that the VM can start
     Check,
+    /// Replace this program with the latest release
+    Update,
     /// Start the VM
     Start,
+    /// Start a new Mac that is deleted when you close it
+    Temporary {
+        /// Set it up yourself, instead of starting with a ready user
+        #[arg(long)]
+        manual: bool,
+    },
     /// Ask macOS to shut down
     Stop {
         /// Turn the VM off at once; unsaved work is lost
@@ -84,6 +94,12 @@ enum Action {
     },
     /// Switch the macOS window to full screen or back
     Fullscreen,
+    /// Use USB devices of this PC in macOS
+    #[command(subcommand)]
+    Usb(UsbAction),
+    /// Changes the driver of a USB device; `usb` runs this as administrator
+    #[command(hide = true, name = usb::COMMAND)]
+    UsbDriver { direction: String, device: String },
     /// Show whether the VM is running
     Status,
     /// Manage disk snapshots
@@ -115,6 +131,22 @@ enum GraphicsAction {
 }
 
 #[derive(Subcommand)]
+enum UsbAction {
+    /// List the USB devices of this PC
+    List,
+    /// Give a device to macOS; Windows cannot use it until you give it back
+    Give {
+        /// Its number in the list, such as 1234:abcd
+        device: String,
+    },
+    /// Give a device back to Windows
+    Return {
+        /// Its number in the list, such as 1234:abcd
+        device: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum SnapshotAction {
     /// List snapshots
     List,
@@ -133,6 +165,14 @@ enum SnapshotAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // This runs as administrator, so it does nothing else.
+    if let Some(Action::UsbDriver { direction, device }) = &cli.command {
+        std::process::exit(usb::run_elevated(device, direction == usb::TAKE));
+    }
+    // Settings that this version cannot read must not stop the next one.
+    if let Some(Action::Update) = cli.command {
+        return update();
+    }
     let home = match cli.home {
         Some(home) => std::path::absolute(home)?,
         None => config::default_home()?,
@@ -144,6 +184,8 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+const INPUT: &str = "keyboards and mice stay in Windows; macOS gets their input anyway";
 
 fn print(text: String) {
     println!("{text}");
@@ -157,6 +199,145 @@ fn start(vm: &Vm) -> Result<String> {
         message += " Press Ctrl+Alt+Win to give the keyboard back to Windows.";
     }
     Ok(message)
+}
+
+/// USB devices for the user to choose from: those that are plugged in, and those
+/// of macOS that are not.
+fn usb_devices(vm: &Vm) -> Result<Vec<UsbDevice>> {
+    let mut devices: Vec<_> = usb::devices()?
+        .into_iter()
+        .map(|device| UsbDevice {
+            place: if vm.config.usb_devices.contains(&device.id) {
+                Place::MacOs
+            } else if device.taken {
+                Place::Free
+            } else if device.input {
+                Place::Input
+            } else {
+                Place::Windows
+            },
+            name: device.name,
+            id: device.id,
+            bluetooth: device.bluetooth,
+        })
+        .collect();
+    for id in &vm.config.usb_devices {
+        if !devices.iter().any(|device| device.id == *id) {
+            let (vendor, product) = usb::model(id).unwrap_or_default();
+            devices.push(UsbDevice {
+                id: id.clone(),
+                name: format!("Not plugged in, {vendor:04x}:{product:04x}"),
+                place: Place::MacOs,
+                bluetooth: false,
+            });
+        }
+    }
+    Ok(devices)
+}
+
+struct UsbDevice {
+    id: String,
+    name: String,
+    place: Place,
+    bluetooth: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Windows,
+    MacOs,
+    /// It has the driver that macOS needs, but macOS does not have it.
+    Free,
+    /// A keyboard or a mouse stays in Windows. macOS gets their input anyway.
+    Input,
+}
+
+impl UsbDevice {
+    /// The number that commands take, such as `1234:abcd`.
+    fn number(&self) -> String {
+        let (vendor, product) = usb::model(&self.id).unwrap_or_default();
+        format!("{vendor:04x}:{product:04x}")
+    }
+
+    fn place(&self) -> &'static str {
+        match self.place {
+            Place::Windows => "in Windows",
+            Place::MacOs => "in macOS",
+            Place::Free => "ready for macOS",
+            Place::Input => "keyboard or mouse, stays in Windows",
+        }
+    }
+}
+
+fn find_usb(vm: &Vm, number: &str) -> Result<UsbDevice> {
+    let mut found: Vec<_> = usb_devices(vm)?
+        .into_iter()
+        .filter(|device| {
+            device.number().eq_ignore_ascii_case(number) || device.id.eq_ignore_ascii_case(number)
+        })
+        .collect();
+    ensure!(
+        found.len() < 2,
+        "several devices have this number; use the menu"
+    );
+    found
+        .pop()
+        .with_context(|| format!("no device has the number {number}; see: potato usb list"))
+}
+
+/// Gives a USB device to macOS, or back to Windows. Returns a message for the
+/// user.
+fn move_usb(home: &Path, device: &str, to_macos: bool) -> Result<String> {
+    if to_macos {
+        Vm::open(home.into())?.can_give_usb(device)?;
+        usb::switch(device, true)?;
+        // The question of Windows can stay open for long, so the settings may
+        // have changed.
+        let mut vm = Vm::open(home.into())?;
+        if let Err(error) = vm.give_usb(device) {
+            return Err(match usb::switch(device, false) {
+                Ok(()) => error,
+                Err(second) => error.context(format!(
+                    "macOS did not get the device, and Windows does not have it back: {second:#}"
+                )),
+            });
+        }
+        return Ok(if matches!(vm.status(), Ok(Status::Stopped)) {
+            "macOS gets the device the next time it starts.".into()
+        } else {
+            "macOS gets the device now. If it does not appear, plug it in again.".into()
+        });
+    }
+    // macOS lets go of it first.
+    let mut vm = Vm::open(home.into())?;
+    let known = vm.config.usb_devices.iter().any(|id| id == device);
+    vm.take_back_usb(device)?;
+    if let Err(error) = usb::switch(device, false) {
+        // Some errors come after Windows took the device back.
+        if known && usb::is_taken(device) {
+            Vm::open(home.into())?.give_usb(device)?;
+        }
+        return Err(error);
+    }
+    Ok("Windows has the device again.".into())
+}
+
+fn update() -> Result<()> {
+    match update::newer()? {
+        Some(version) => {
+            update::install(version, &print)?;
+            println!("Potato VM is now version {version}");
+        }
+        None => println!("{}", latest()),
+    }
+    Ok(())
+}
+
+fn latest() -> String {
+    format!(
+        "You already have the latest version, {}.",
+        Version::current()
+    )
 }
 
 /// Deletes macOS, all files of Potato VM and, once it ends, this program.
@@ -266,6 +447,9 @@ fn run(vm: &mut Vm, action: Action) -> Result<()> {
         }
         Action::Start => println!("{}", start(vm)?),
         Action::Watch => vm.watch()?,
+        Action::Temporary { manual } => {
+            println!("{}", temporary::start(vm, !manual, &print)?);
+        }
         Action::Stop { force: true } => {
             vm.force_stop()?;
             println!("The VM is off");
@@ -278,9 +462,44 @@ fn run(vm: &mut Vm, action: Action) -> Result<()> {
             let on = vm.toggle_full_screen()?;
             println!("Full screen is {}", if on { "on" } else { "off" });
         }
+        Action::Usb(action) => match action {
+            UsbAction::List => {
+                for device in usb_devices(vm)? {
+                    println!("{}  {} ({})", device.number(), device.name, device.place());
+                }
+            }
+            UsbAction::Give { device } => {
+                let device = find_usb(vm, &device)?;
+                ensure!(device.place != Place::Input, "{INPUT}");
+                ensure!(device.place != Place::MacOs, "macOS already has it");
+                if device.bluetooth {
+                    println!(
+                        "Bluetooth stops in Windows. Answer No if your keyboard or mouse uses it."
+                    );
+                }
+                println!("Windows now asks for permission to change the driver.");
+                println!("{}", move_usb(&vm.home, &device.id, true)?);
+            }
+            UsbAction::Return { device } => {
+                let device = find_usb(vm, &device)?;
+                ensure!(
+                    matches!(device.place, Place::MacOs | Place::Free),
+                    "Windows already has it"
+                );
+                println!("Windows now asks for permission to change the driver.");
+                println!("{}", move_usb(&vm.home, &device.id, false)?);
+            }
+        },
+        Action::Update | Action::UsbDriver { .. } => unreachable!("main handles it"),
         Action::Status => println!("{}", vm.status()?),
         Action::Snapshot(action) => run_snapshot(vm, action)?,
-        Action::Logs { lines } => println!("{}", vm.log_tail(lines)),
+        Action::Logs { lines } => println!(
+            "{}",
+            temporary::running(vm)
+                .as_ref()
+                .unwrap_or(vm)
+                .log_tail(lines)
+        ),
         Action::Command => {
             let (program, args) = vm.command()?;
             println!("{}", program.display());

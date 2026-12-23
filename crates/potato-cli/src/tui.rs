@@ -2,11 +2,14 @@
 
 use std::{
     io,
+    path::PathBuf,
+    process::Command,
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::Duration,
 };
 
+use crate::{Place, UsbDevice};
 use anyhow::Result;
 use potato_core::{
     Status, Vm,
@@ -15,7 +18,9 @@ use potato_core::{
     graphics::{BASIC, REIMS_VGPU},
     install, sharing,
     snapshot::{self, Snapshot},
-    uninstall, wipe,
+    temporary, uninstall,
+    update::{self, Version},
+    wipe,
 };
 use ratatui::{
     DefaultTerminal, Frame,
@@ -26,19 +31,22 @@ use ratatui::{
     widgets::{Block, Clear, List, ListState, Paragraph, Wrap},
 };
 
-const MENU: [&str; 9] = [
+const MENU: [&str; 11] = [
     "Start",
     "Shut down",
     "Force stop",
     "Full screen",
+    "USB devices",
     "Snapshots",
     "Settings",
     "Install, wipe or uninstall",
     "Check setup",
     "View log",
+    UPDATE,
 ];
+const UPDATE: &str = "Update";
 /// The settings screen, by category.
-const SETTINGS: [(&str, &[Setting]); 6] = [
+const SETTINGS: [(&str, &[Setting]); 8] = [
     (
         "Performance",
         &[Setting::Memory, Setting::Cores, Setting::Graphics],
@@ -57,10 +65,17 @@ const SETTINGS: [(&str, &[Setting]); 6] = [
         "Sharing with Windows",
         &[Setting::SharedFolder, Setting::SharedClipboard],
     ),
+    ("Security", &[Setting::TemporaryMac]),
     ("Sound", &[Setting::Sound, Setting::Microphone]),
     ("New macOS", &[Setting::SkipSetup]),
+    ("Potato VM", &[Setting::CheckUpdates]),
 ];
 const UNINSTALL_ALL: &str = "Uninstall macOS and Potato VM";
+const TEMPORARY: [&str; 3] = [
+    "Ready to use: the account is made for you",
+    "Set it up myself: Apple's normal setup",
+    "Cancel",
+];
 const MEMORY_STEP: u32 = 1024;
 const SAVED: &str = "Saved. Changes apply the next time the VM starts.";
 
@@ -76,9 +91,12 @@ enum Setting {
     Network,
     SharedFolder,
     SharedClipboard,
+    /// Opens a screen, instead of changing something.
+    TemporaryMac,
     Sound,
     Microphone,
     SkipSetup,
+    CheckUpdates,
 }
 
 impl Setting {
@@ -90,6 +108,9 @@ impl Setting {
     }
 
     fn line(self, config: &Config) -> String {
+        if self == Self::TemporaryMac {
+            return "Temporary Mac          press Enter   a new Mac that deletes itself".into();
+        }
         let switch = |on: bool| String::from(if on { "on" } else { "off" });
         let (name, value, hint) = match self {
             Self::Memory => ("Memory", format!("{} MB", config.memory_mb), ""),
@@ -153,6 +174,12 @@ impl Setting {
                 ("Skip setup", "on".into(), "makes the user PotatoVM for you")
             }
             Self::SkipSetup => ("Skip setup", "off".into(), "you set up macOS yourself"),
+            Self::TemporaryMac => unreachable!("it has no value"),
+            Self::CheckUpdates => (
+                "Look for updates",
+                switch(config.check_updates),
+                "when this menu opens",
+            ),
         };
         format!("{name:<22} < {value} >  {hint}")
     }
@@ -161,8 +188,10 @@ impl Setting {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Menu,
+    Usb,
     Snapshots,
     Settings,
+    Temporary,
     MacOs,
     Checks,
     Log,
@@ -175,25 +204,41 @@ enum Task {
     ShutDown,
     ForceStop,
     FullScreen,
+    Temporary {
+        automatic: bool,
+    },
     Install,
     Wipe,
     Uninstall,
     UninstallAll,
+    ListUsb,
+    /// Gives a device to macOS, or back to Windows.
+    MoveUsb {
+        device: String,
+        to_macos: bool,
+    },
     ListSnapshots,
     CreateSnapshot(String),
     RestoreSnapshot(String),
     DeleteSnapshot(String),
     Check,
+    Update,
 }
 
 enum Update {
     Status(Result<Status, String>),
+    /// The devices to show, and those that the settings name now.
+    Usb(Vec<UsbDevice>, Vec<String>),
     Snapshots(Vec<Snapshot>),
     Checks(Vec<Check>),
     /// What a long task does now.
     Progress(String),
     /// Potato VM is gone, with a message to show after the menu closes.
     Uninstalled(String),
+    /// GitHub has a newer version.
+    NewVersion(Version),
+    /// Another version is in place, so the menu opens again with this program.
+    Restart(PathBuf),
     /// The task ended, with a message to show.
     Done(Result<String, String>),
 }
@@ -208,21 +253,33 @@ struct App {
     screen: Screen,
     selected: ListState,
     status: Result<Status, String>,
+    usb: Vec<UsbDevice>,
     snapshots: Vec<Snapshot>,
     checks: Vec<Check>,
     log: String,
     dialog: Option<Dialog>,
     message: Result<String, String>,
     busy: bool,
+    /// A USB device changes its driver. Closing the menu now would leave it in
+    /// between.
+    moving_usb: bool,
     quit: bool,
     /// What to print after the menu closes.
     farewell: Option<String>,
+    new_version: Option<Version>,
+    /// What to start after the menu closes.
+    restart: Option<PathBuf>,
     sender: Sender<Update>,
 }
 
 pub fn run(vm: Vm) -> io::Result<()> {
     let (sender, receiver) = mpsc::channel();
     watch_status(vm.clone(), sender.clone());
+    update::delete_old();
+    temporary::clean_up(&vm);
+    if vm.config.check_updates {
+        look_for_updates(sender.clone());
+    }
     let mut app = App::new(vm, sender);
     let mut terminal = ratatui::init();
     let result = app.run(&mut terminal, &receiver);
@@ -230,7 +287,24 @@ pub fn run(vm: Vm) -> io::Result<()> {
     if let Some(text) = app.farewell {
         println!("{text}");
     }
+    if let Some(program) = app.restart {
+        // The thread that watches the VM ends when nobody listens.
+        drop(receiver);
+        Command::new(program)
+            .arg("--home")
+            .arg(&app.vm.home)
+            .status()?;
+    }
     result
+}
+
+/// Without internet, the menu just does not mention a new version.
+fn look_for_updates(sender: Sender<Update>) {
+    thread::spawn(move || {
+        if let Ok(Some(version)) = update::newer() {
+            let _ = sender.send(Update::NewVersion(version));
+        }
+    });
 }
 
 fn watch_status(vm: Vm, sender: Sender<Update>) {
@@ -252,14 +326,18 @@ impl App {
             screen: Screen::Menu,
             selected: ListState::default().with_selected(Some(0)),
             status: Ok(Status::Stopped),
+            usb: Vec::new(),
             snapshots: Vec::new(),
             checks: Vec::new(),
             log: String::new(),
             dialog: None,
             message: Ok(String::new()),
             busy: false,
+            moving_usb: false,
             quit: false,
             farewell: None,
+            new_version: None,
+            restart: None,
             sender,
         }
     }
@@ -279,7 +357,7 @@ impl App {
                 && key.kind == KeyEventKind::Press
             {
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    self.quit = true;
+                    self.close();
                 } else {
                     self.key(key.code);
                 }
@@ -297,6 +375,14 @@ impl App {
                 }
                 self.status = status;
             }
+            Update::Usb(devices, known) => {
+                self.usb = devices;
+                self.vm.config.usb_devices = known;
+                // Drawing the empty list before took the selection away.
+                if self.screen == Screen::Usb && self.selected.selected().is_none() {
+                    self.selected.select(Some(0));
+                }
+            }
             Update::Snapshots(snapshots) => {
                 self.snapshots = snapshots;
                 if self.screen == Screen::Snapshots {
@@ -309,8 +395,14 @@ impl App {
                 self.farewell = Some(text);
                 self.quit = true;
             }
+            Update::NewVersion(version) => self.new_version = Some(version),
+            Update::Restart(program) => {
+                self.restart = Some(program);
+                self.quit = true;
+            }
             Update::Done(message) => {
                 self.busy = false;
+                self.moving_usb = false;
                 self.message = message;
             }
         }
@@ -321,6 +413,7 @@ impl App {
             return;
         }
         self.busy = true;
+        self.moving_usb = matches!(task, Task::MoveUsb { .. });
         self.message = Ok("Working...".into());
         let (vm, sender) = (self.vm.clone(), self.sender.clone());
         thread::spawn(move || {
@@ -335,18 +428,30 @@ impl App {
             return;
         }
         match key {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Esc if self.screen == Screen::Menu => self.quit = true,
+            KeyCode::Char('q') => self.close(),
+            KeyCode::Esc if self.screen == Screen::Menu => self.close(),
+            KeyCode::Esc if self.screen == Screen::Temporary => self.open(Screen::Settings),
             KeyCode::Esc => self.open(Screen::Menu),
             KeyCode::Up | KeyCode::Char('k') => self.selected.select_previous(),
             KeyCode::Down | KeyCode::Char('j') => self.selected.select_next(),
             _ => match self.screen {
                 Screen::Menu if key == KeyCode::Enter => self.choose(),
+                Screen::Usb => self.usb_key(key),
                 Screen::Snapshots => self.snapshot_key(key),
                 Screen::Settings => self.settings_key(key),
+                Screen::Temporary if key == KeyCode::Enter => self.choose_temporary(),
                 Screen::MacOs if key == KeyCode::Enter => self.choose_macos(),
                 _ => {}
             },
+        }
+    }
+
+    fn close(&mut self) {
+        if self.moving_usb {
+            self.message =
+                Ok("Wait until the USB device has moved, and answer Windows' question.".into());
+        } else {
+            self.quit = true;
         }
     }
 
@@ -392,21 +497,27 @@ impl App {
             }
             Some(3) => self.spawn(Task::FullScreen),
             Some(4) => {
+                self.open(Screen::Usb);
+                self.spawn(Task::ListUsb);
+            }
+            Some(5) => {
                 self.open(Screen::Snapshots);
                 self.snapshots.clear();
                 self.spawn(Task::ListSnapshots);
             }
-            Some(5) => self.open(Screen::Settings),
-            Some(6) => self.open(Screen::MacOs),
-            Some(7) => {
+            Some(6) => self.open(Screen::Settings),
+            Some(7) => self.open(Screen::MacOs),
+            Some(8) => {
                 self.open(Screen::Checks);
                 self.checks.clear();
                 self.spawn(Task::Check);
             }
-            Some(8) => {
+            Some(9) => {
                 self.open(Screen::Log);
-                self.log = self.vm.log_tail(200);
+                let temporary = temporary::running(&self.vm);
+                self.log = temporary.as_ref().unwrap_or(&self.vm).log_tail(200);
             }
+            Some(10) => self.spawn(Task::Update),
             _ => {}
         }
     }
@@ -449,6 +560,50 @@ impl App {
         });
     }
 
+    fn usb_key(&mut self, key: KeyCode) {
+        let selected = self.selected.selected().and_then(|row| self.usb.get(row));
+        match (key, selected) {
+            (KeyCode::Char('r'), _) => self.spawn(Task::ListUsb),
+            (KeyCode::Enter | KeyCode::Char('w'), Some(device)) if device.place == Place::Input => {
+                self.message = Err(crate::INPUT.into());
+            }
+            (KeyCode::Enter | KeyCode::Char('w'), Some(device)) => {
+                let to_macos = key == KeyCode::Enter && device.place != Place::MacOs;
+                if !to_macos && device.place == Place::Windows {
+                    self.message = Ok("Windows already has it.".into());
+                    return;
+                }
+                let question = if to_macos && device.bluetooth {
+                    format!(
+                        "Give {} to macOS? Bluetooth then STOPS in Windows. Do not do this \
+                        if your keyboard or mouse uses Bluetooth.",
+                        device.name
+                    )
+                } else if to_macos {
+                    format!(
+                        "Give {} to macOS? Close its files first. Windows cannot use it \
+                        until you give it back here. Windows asks for permission next.",
+                        device.name
+                    )
+                } else {
+                    format!(
+                        "Give {} back to Windows? Eject it in macOS first. Windows asks \
+                        for permission next.",
+                        device.name
+                    )
+                };
+                self.dialog = Some(Dialog::Confirm {
+                    question,
+                    task: Task::MoveUsb {
+                        device: device.id.clone(),
+                        to_macos,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn snapshot_key(&mut self, key: KeyCode) {
         let selected = self
             .selected
@@ -469,7 +624,27 @@ impl App {
         };
     }
 
+    fn choose_temporary(&mut self) {
+        let automatic = match self.selected.selected() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => return self.open(Screen::Settings),
+        };
+        self.dialog = Some(Dialog::Confirm {
+            question: format!("{} Start it?", temporary::NOTICE),
+            task: Task::Temporary { automatic },
+        });
+    }
+
     fn settings_key(&mut self, key: KeyCode) {
+        let on_temporary = Setting::all().nth(self.selected.selected().unwrap_or(0))
+            == Some(Setting::TemporaryMac);
+        if on_temporary {
+            if key == KeyCode::Enter {
+                self.open(Screen::Temporary);
+            }
+            return;
+        }
         let increase = match key {
             KeyCode::Left => false,
             KeyCode::Right => true,
@@ -522,6 +697,7 @@ impl App {
                 };
                 return;
             }
+            Setting::TemporaryMac => return,
             Setting::FullScreen => config.full_screen = !config.full_screen,
             Setting::CleanStart => config.clean_start = !config.clean_start,
             Setting::Network => config.private_network = !config.private_network,
@@ -530,12 +706,10 @@ impl App {
             Setting::Sound => config.sound = !config.sound,
             Setting::Microphone => config.microphone = !config.microphone,
             Setting::SkipSetup => config.skip_setup = !config.skip_setup,
+            Setting::CheckUpdates => config.check_updates = !config.check_updates,
         }
-        self.message = match config.save(&self.vm.home) {
-            Ok(()) => {
-                self.vm.config = config;
-                Ok(self.saved(setting))
-            }
+        self.message = match self.vm.save_settings(config) {
+            Ok(()) => Ok(self.saved(setting)),
             Err(error) => Err(format!("{error:#}")),
         };
     }
@@ -546,6 +720,7 @@ impl App {
         let on = match setting {
             Setting::SharedFolder => config.shared_folder,
             Setting::SharedClipboard => config.shared_clipboard,
+            Setting::CheckUpdates => return "Saved.".into(),
             _ => return SAVED.into(),
         };
         if !on {
@@ -579,7 +754,27 @@ impl App {
 
         self.draw_header(frame, header);
         match self.screen {
-            Screen::Menu => self.draw_list(frame, body, "Menu", MENU.map(Line::from).into()),
+            Screen::Menu => {
+                let items = MENU.map(|item| self.menu_line(item)).into();
+                self.draw_list(frame, body, "Menu", items);
+            }
+            Screen::Usb => {
+                let items = self
+                    .usb
+                    .iter()
+                    .map(|device| {
+                        let color = match device.place {
+                            Place::MacOs => Color::Green,
+                            _ => Color::DarkGray,
+                        };
+                        Line::from(vec![
+                            Span::from(format!("{:<36} ", device.name)),
+                            Span::from(device.place()).fg(color),
+                        ])
+                    })
+                    .collect();
+                self.draw_list(frame, body, "USB devices", items);
+            }
             Screen::Snapshots => {
                 let items = self
                     .snapshots
@@ -589,6 +784,10 @@ impl App {
                 self.draw_list(frame, body, "Snapshots", items);
             }
             Screen::Settings => self.draw_settings(frame, body),
+            Screen::Temporary => {
+                let items = TEMPORARY.map(Line::from).into();
+                self.draw_list(frame, body, "Temporary Mac", items);
+            }
             Screen::MacOs => {
                 let title = if self.vm.disk().exists() {
                     "macOS: Already installed"
@@ -623,13 +822,26 @@ impl App {
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), message);
         let keys = match self.screen {
             Screen::Menu => "↑↓ move   Enter select   Q quit",
+            Screen::Usb => {
+                "↑↓ move   Enter give or take back   W back to Windows   R look again   Esc back"
+            }
             Screen::Snapshots => "↑↓ move   N new   R restore   D delete   Esc back",
             Screen::Settings => "↑↓ move   ←→ change   Esc back",
-            Screen::MacOs => "↑↓ move   Enter select   Esc back",
+            Screen::Temporary | Screen::MacOs => "↑↓ move   Enter select   Esc back",
             Screen::Checks | Screen::Log => "Esc back",
         };
         frame.render_widget(Line::from(keys).dim(), help);
         self.draw_dialog(frame);
+    }
+
+    fn menu_line(&self, item: &'static str) -> Line<'static> {
+        match self.new_version {
+            Some(version) if item == UPDATE => Line::from(vec![
+                Span::from(item),
+                Span::from(format!("   version {version} is ready")).green(),
+            ]),
+            _ => Line::from(item),
+        }
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -728,6 +940,11 @@ fn perform(vm: &Vm, task: Task, sender: &Sender<Update>) -> Result<String> {
             vm.force_stop()?;
             return Ok("The VM is off.".into());
         }
+        Task::Temporary { automatic } => {
+            return temporary::start(vm, automatic, &|text| {
+                let _ = sender.send(Update::Progress(text));
+            });
+        }
         Task::Install => {
             install::install(vm, &|text| {
                 let _ = sender.send(Update::Progress(text));
@@ -765,6 +982,25 @@ fn perform(vm: &Vm, task: Task, sender: &Sender<Update>) -> Result<String> {
                 "Fix the errors before you start the VM.".into()
             });
         }
+        Task::Update => {
+            let Some(version) = update::newer()? else {
+                return Ok(crate::latest());
+            };
+            let program = update::install(version, &|text| {
+                let _ = sender.send(Update::Progress(text));
+            })?;
+            let _ = sender.send(Update::Restart(program));
+            return Ok(String::new());
+        }
+        Task::ListUsb => {
+            list_usb(vm, sender)?;
+            return Ok(String::new());
+        }
+        Task::MoveUsb { device, to_macos } => {
+            let result = crate::move_usb(&vm.home, &device, to_macos);
+            let listed = list_usb(vm, sender);
+            return result.and_then(|text| listed.map(|()| text));
+        }
         Task::ListSnapshots => String::new(),
         Task::CreateSnapshot(name) => {
             snapshot::create(vm, &name)?;
@@ -781,6 +1017,13 @@ fn perform(vm: &Vm, task: Task, sender: &Sender<Update>) -> Result<String> {
     };
     let _ = sender.send(Update::Snapshots(snapshot::list(vm)?));
     Ok(message)
+}
+
+fn list_usb(vm: &Vm, sender: &Sender<Update>) -> Result<()> {
+    let vm = Vm::open(vm.home.clone())?;
+    let devices = crate::usb_devices(&vm)?;
+    let _ = sender.send(Update::Usb(devices, vm.config.usb_devices));
+    Ok(())
 }
 
 fn check_line(check: &Check) -> Line<'static> {
@@ -862,7 +1105,7 @@ mod tests {
             ("Already installed", "DELETES"),
         ] {
             app.open(Screen::Menu);
-            app.selected.select(Some(6));
+            app.selected.select(Some(7));
             app.key(KeyCode::Enter);
             let text = screen(&mut app);
             assert!(text.contains(title) && text.contains("Cancel"), "{text}");
@@ -894,6 +1137,63 @@ mod tests {
         assert!(!app.quit && screen(&mut app).contains("it is in use"));
         app.apply(Update::Uninstalled("Gone.".into()));
         assert!(app.quit && app.farewell.as_deref() == Some("Gone."));
+    }
+
+    #[test]
+    fn usb_devices_move_after_a_question() {
+        let mut app = app(std::path::Path::new("data"));
+        app.open(Screen::Usb);
+        screen(&mut app);
+        let device = |name: &str, place| UsbDevice {
+            id: r"USB\VID_1234&PID_5678\1".into(),
+            name: name.into(),
+            place,
+            bluetooth: name == "Adapter",
+        };
+        app.apply(Update::Usb(
+            vec![
+                device("Stick", Place::Windows),
+                device("Phone", Place::MacOs),
+                device("Adapter", Place::Windows),
+                device("Mouse", Place::Input),
+            ],
+            Vec::new(),
+        ));
+        assert!(screen(&mut app).contains("> Stick"));
+        for (row, answer) in [
+            "Give Stick to macOS?",
+            "Give Phone back",
+            "Bluetooth then STOPS",
+            "stay in Windows",
+        ]
+        .iter()
+        .enumerate()
+        {
+            app.selected.select(Some(row));
+            app.key(KeyCode::Enter);
+            let text = screen(&mut app);
+            assert!(text.contains(answer), "{text}");
+            assert_eq!(app.dialog.is_some(), row < 3);
+            app.key(KeyCode::Char('n'));
+            assert!(!app.busy);
+        }
+        app.moving_usb = true;
+        app.key(KeyCode::Char('q'));
+        assert!(!app.quit && screen(&mut app).contains("Wait until"));
+        app.apply(Update::Done(Ok(String::new())));
+        app.key(KeyCode::Char('q'));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn offers_a_new_version_and_restarts() {
+        let mut app = app(std::path::Path::new("data"));
+        assert!(!screen(&mut app).contains("is ready"));
+        app.apply(Update::NewVersion(Version::current()));
+        let ready = format!("Update   version {} is ready", Version::current());
+        assert!(screen(&mut app).contains(&ready));
+        app.apply(Update::Restart("potato.exe".into()));
+        assert!(app.quit && app.restart.is_some());
     }
 
     #[test]
@@ -950,6 +1250,7 @@ mod tests {
                 Setting::Sound,
                 Setting::Microphone,
                 Setting::SkipSetup,
+                Setting::CheckUpdates,
             ] {
                 choose(&mut app, setting);
                 app.key(KeyCode::Right);
@@ -964,12 +1265,43 @@ mod tests {
                     config.shared_clipboard,
                     config.sound,
                     config.microphone,
-                    config.skip_setup
+                    config.skip_setup,
+                    config.check_updates
                 ),
-                (on, !on, !on, on, on, !on, on, on)
+                (on, !on, !on, on, on, !on, on, on, !on)
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_temporary_mac_starts_after_a_question() {
+        let mut app = app(std::path::Path::new("data"));
+        app.open(Screen::Settings);
+        app.selected
+            .select(Setting::all().position(|it| it == Setting::TemporaryMac));
+        assert!(screen(&mut app).contains("Temporary Mac"));
+        app.key(KeyCode::Right);
+        assert!(app.screen == Screen::Settings);
+        for row in 0..2 {
+            app.open(Screen::Settings);
+            app.selected
+                .select(Setting::all().position(|it| it == Setting::TemporaryMac));
+            app.key(KeyCode::Enter);
+            assert!(screen(&mut app).contains("Ready to use"));
+            app.selected.select(Some(row));
+            app.key(KeyCode::Enter);
+            assert!(screen(&mut app).contains("is DELETED"));
+            assert!(matches!(
+                app.dialog,
+                Some(Dialog::Confirm { task: Task::Temporary { automatic }, .. })
+                    if automatic == (row == 0)
+            ));
+            app.key(KeyCode::Char('n'));
+            assert!(!app.busy);
+        }
+        app.key(KeyCode::Esc);
+        assert!(app.screen == Screen::Settings);
     }
 
     #[test]
@@ -986,9 +1318,9 @@ mod tests {
             assert!(shown, "{start}{text}");
         }
         assert!(start.contains(">   Memory"), "{start}");
-        assert!(text.contains(">   Skip setup"), "{text}");
+        assert!(text.contains(">   Look for updates"), "{text}");
         app.key(KeyCode::Up);
-        assert!(screen(&mut app).contains(">   Microphone"));
+        assert!(screen(&mut app).contains(">   Skip setup"));
     }
 
     #[test]

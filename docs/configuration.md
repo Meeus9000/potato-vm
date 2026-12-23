@@ -2,7 +2,7 @@
 
 ## Install and update Potato VM
 
-This installs the latest release, or updates to it. Run it in PowerShell:
+This installs the latest release. Run it in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/Meeus9000/potato-vm/main/install.ps1 | iex
@@ -10,7 +10,11 @@ irm https://raw.githubusercontent.com/Meeus9000/potato-vm/main/install.ps1 | iex
 
 In Command Prompt, use `powershell -c "irm https://raw.githubusercontent.com/Meeus9000/potato-vm/main/install.ps1 | iex"`, and open a new window afterwards.
 
-The program goes to `%LOCALAPPDATA%\Programs\PotatoVM`, and that folder is added to your `PATH`. To use another folder, set `$env:POTATO_INSTALL_DIR` first. An update keeps macOS and your settings. If the menu is open or macOS runs, the old version goes on until you close them.
+The program goes to `%LOCALAPPDATA%\Programs\PotatoVM`, and that folder is added to your `PATH`. To use another folder, set `$env:POTATO_INSTALL_DIR` first.
+
+To update, choose **Update** in the menu, or run `potato update`. It downloads the latest release from GitHub, checks it, replaces the program and opens the menu again. An update keeps macOS and your settings, and works while macOS runs. The command above updates too, but may ask you to shut down macOS first. The old version stays next to the new one as `potato.old.exe` until the menu opens again.
+
+The menu asks GitHub for the latest version number when it opens, and shows it next to **Update** when there is a new one. It installs nothing by itself. Turn off **Look for updates** in the settings if you do not want this.
 
 The program is not signed, so some antivirus programs may warn about it.
 
@@ -27,6 +31,7 @@ Potato VM keeps its files in `PotatoVM` inside your user folder. Set `POTATO_VM_
 | `installer` | Apple's recovery system, while macOS is being installed |
 | `firmware-vars.fd` | UEFI variables, created on first start |
 | `qemu.log` | Output of the last start |
+| `temporary-mac` | A [temporary Mac](#temporary-mac), until you close it |
 | `qemu.pid` | Process number of QEMU while the VM runs |
 
 ## Settings
@@ -52,6 +57,8 @@ Potato VM keeps its files in `PotatoVM` inside your user folder. Set `POTATO_VM_
 | `shared_clipboard` | `false` | Share copied text between Windows and macOS |
 | `sound` | `true` | Play the sound of macOS on this PC |
 | `microphone` | `false` | Let macOS record with the microphone of this PC; needs `sound` |
+| `usb_devices` | none | USB devices that macOS uses; change them in the menu |
+| `check_updates` | `true` | Ask GitHub for a newer version when the menu opens |
 | `display` | `sdl` | QEMU window type; not used with `reims-vgpu` |
 | `disk` | `macos.qcow2` | macOS disk |
 | `opencore` | `opencore` | OpenCore folder or disk image |
@@ -207,6 +214,32 @@ Finder can take a few seconds to show new files. If macOS says that the folder d
 
 While the folder is on, macOS cannot leave it, and cannot put files there that Windows opens by itself, such as shortcuts. Windows treats files from macOS like downloads and warns before it runs a program. It does not check them for viruses in a special way, so be careful with files that untrusted software could have changed.
 
+## Temporary Mac
+
+A temporary Mac starts like new and deletes itself when you close its window or shut it down. Use it to try software without touching your own macOS. Shut down your own macOS, open the settings, go to **Temporary Mac** under **Security**, press Enter and choose:
+
+- **Ready to use** starts with the user `PotatoVM`, whose password is `potato`. See [Skip Apple's setup](#skip-apples-setup).
+- **Set it up myself** starts Apple's normal setup.
+
+`potato temporary` and `potato temporary --manual` do the same. It takes a few minutes and downloads nothing. Leave the macOS window alone until it closed once and opened again.
+
+The temporary Mac reads macOS from your own disk and keeps its changes in the folder `temporary-mac` of the data folder. It never writes to your own disk. The shared folder, shared clipboard, microphone, USB devices and `extra_args` are off, and it uses the private network, whatever your settings say. If the PC turns off, the folder is deleted the next time the menu opens. Only one of the two Macs can run at a time.
+
+Your files are not in a temporary Mac, but it can read the disk that they are on. Software with full rights in it could look for them there, although it cannot change them. For software that you really do not trust, use a macOS that never had your files. The disk must not be encrypted with FileVault.
+
+## USB devices
+
+**USB devices** in the menu lists what is plugged into this PC. Choose a device and press Enter to give it to macOS, and again to give it back to Windows. It works while macOS runs or is off.
+
+- Windows cannot use a device while macOS has it. Close files on a USB stick before you give it away, and eject it in macOS before you take it back.
+- Windows asks for permission each time, because the device gets another driver: WinUSB, which is a part of Windows. Nothing is downloaded or installed. Giving the device back restores its normal driver.
+- The device stays with macOS when you unplug it or restart the PC. Without a serial number, it counts as another device in another USB port.
+- Keyboards and mice stay in Windows, so you cannot lock yourself out. The same goes for a Bluetooth adapter that a keyboard or mouse uses. macOS gets their input through its window anyway.
+- macOS can have up to four devices, but not two of the same model. It gets none while it is being installed or wiped.
+- Give all devices back before you uninstall Potato VM.
+
+If a device still does not work in Windows, open Device Manager, right-click it under **Universal Serial Bus devices**, choose **Uninstall device**, and plug it in again.
+
 ## Ports
 
 All ports accept connections only from the same PC. Any program running on that PC can use the control port. The private network uses the two ports after it, 4456 and 4457 by default. The shared folder and clipboard use the next one, 4458, and only while one of them is on.
@@ -227,10 +260,16 @@ All ports accept connections only from the same PC. Any program running on that 
 | `potato graphics on` | Use the installed reims-vgpu |
 | `potato graphics off` | Use the basic display |
 | `potato check` | Check the setup |
+| `potato update` | Replace Potato VM with the latest release |
 | `potato start` | Start the VM |
+| `potato temporary` | Start a new Mac that deletes itself when you close it |
+| `potato temporary --manual` | The same, with Apple's normal setup |
 | `potato stop` | Ask macOS to shut down |
 | `potato stop --force` | Turn the VM off at once |
 | `potato fullscreen` | Switch the macOS window to full screen or back |
+| `potato usb list` | List the USB devices of this PC |
+| `potato usb give <number>` | Give a USB device to macOS |
+| `potato usb return <number>` | Give it back to Windows |
 | `potato status` | Show whether the VM is running |
 | `potato snapshot list` | List snapshots |
 | `potato snapshot create <name>` | Create a snapshot |

@@ -37,6 +37,19 @@ const POLL: Duration = Duration::from_secs(2);
 
 /// Wipes macOS and starts it again. The caller must have the user's agreement.
 pub fn wipe(vm: &Vm, progress: &dyn Fn(String)) -> Result<()> {
+    empty(
+        vm,
+        "Wiping macOS; do not touch its window, it does everything by itself",
+        progress,
+    )?;
+    // `start` also removes the variables that ask for the recovery system.
+    progress("Starting macOS".into());
+    vm.start()
+}
+
+/// Makes macOS like new and leaves the VM off. `message` tells the user what
+/// happens in the window.
+pub(crate) fn empty(vm: &Vm, message: &str, progress: &dyn Fn(String)) -> Result<()> {
     ensure!(vm.status()? == Status::Stopped, "shut down the VM first");
     let disk = vm.disk();
     ensure!(disk.exists(), "macOS is not installed");
@@ -56,7 +69,7 @@ pub fn wipe(vm: &Vm, progress: &dyn Fn(String)) -> Result<()> {
     vm.start_with(Some(installer))?;
     install::run_script(vm, progress)?;
 
-    progress("Wiping macOS; leave its window alone, it closes by itself".into());
+    progress(message.into());
     let deadline = Instant::now() + TIMEOUT;
     let mut wiped = false;
     while vm.status()? != Status::Stopped {
@@ -79,9 +92,7 @@ pub fn wipe(vm: &Vm, progress: &dyn Fn(String)) -> Result<()> {
             snapshot::delete(vm, &old.name)?;
         }
     }
-    // `start` also removes the variables that ask for the recovery system.
-    progress("Starting macOS".into());
-    vm.start()
+    Ok(())
 }
 
 /// Recovery has few tools, so this uses little more than the shell itself.

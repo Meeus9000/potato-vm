@@ -8,7 +8,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{Status, Vm, components, config, graphics, install, vm::in_use};
+use crate::{
+    Config, Status, Vm, components, config, graphics, install, temporary, update, vm::in_use,
+};
 
 pub const WARNING: &str = "This DELETES macOS with everything in it, all snapshots and \
     settings, and Potato VM itself. It cannot be undone. Files in the shared folder stay.";
@@ -17,6 +19,12 @@ pub const WARNING: &str = "This DELETES macOS with everything in it, all snapsho
 /// stay, as they hold files of the user.
 pub fn delete_files(vm: &Vm) -> Result<Vec<PathBuf>> {
     ensure!(vm.status()? == Status::Stopped, "shut down the VM first");
+    // Without Potato VM, Windows could not use them any more.
+    let config = Config::load(&vm.home).unwrap_or_else(|_| vm.config.clone());
+    ensure!(
+        config.usb_devices.is_empty(),
+        "give your USB devices back to Windows first, under USB devices in the menu"
+    );
     let disk = vm.disk();
     ensure!(
         !disk.exists() || !in_use(&disk),
@@ -43,6 +51,7 @@ pub fn delete_files(vm: &Vm) -> Result<Vec<PathBuf>> {
             components::FOLDER,
             graphics::FOLDER,
             graphics::PARTIAL,
+            temporary::FOLDER,
             "screen.ppm",
             "qemu.log",
             "qemu.pid",
@@ -114,20 +123,23 @@ pub fn delete_program() -> Result<()> {
     delete_later(&std::env::current_exe()?)
 }
 
-/// The names that `install.ps1` gives the program and the one it replaced.
-const PROGRAMS: [&str; 2] = ["potato.exe", "potato.old.exe"];
-
-/// Whether the folder is only for this program, as `install.ps1` makes it.
+/// Whether the folder is only for this program, as `install.ps1` makes it. An
+/// update leaves the versions that it replaced.
 fn is_own_folder(folder: &Path) -> bool {
     fs::read_dir(folder).is_ok_and(|mut entries| {
         entries.all(|entry| {
-            entry.is_ok_and(|entry| PROGRAMS.iter().any(|name| entry.file_name() == *name))
+            entry.is_ok_and(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name == "potato.exe" || update::is_left_over(name))
+            })
         })
     })
 }
 
 /// Windows cannot delete a program that runs, so its command line waits for the
-/// end, for up to two minutes.
+/// end, for up to two minutes. After an update, an old version can run too.
 #[cfg(windows)]
 fn delete_later(program: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
@@ -140,23 +152,26 @@ fn delete_later(program: &Path) -> Result<()> {
         fs::read_to_string(root.join(".crates.toml")).is_ok_and(|list| list.contains("potato-cli "))
     });
     let (mut uninstall, mut clean_up) = ("", "");
+    let mut old = "potato.old.exe";
     if let Some(root) = cargo {
         command.env("POTATO_ROOT", root);
         uninstall = r#"& cargo uninstall --root "%POTATO_ROOT%" potato-cli >nul 2>nul "#;
     } else if is_own_folder(folder) {
         remove_from_path(folder, &system);
+        old = "potato.old*.exe";
         command
             .env("POTATO_FOLDER", folder)
-            .env("POTATO_OLD", folder.join(PROGRAMS[1]));
+            .env("POTATO_NEW", folder.join("potato.new.exe*"));
         // This deletes the folder only if it is empty.
-        clean_up = r#" & del /f /q "%POTATO_OLD%" >nul 2>nul & rmdir "%POTATO_FOLDER%" >nul 2>nul"#;
+        clean_up = r#" & del /f /q "%POTATO_NEW%" >nul 2>nul & rmdir "%POTATO_FOLDER%" >nul 2>nul"#;
     }
     // The paths are in variables, so no character in them can end the quotes.
     command
         .raw_arg(format!(
-            r#"/d /v:off /s /c "(for /l %i in (1,1,120) do @if exist "%POTATO_PROGRAM%" (ping -n 2 127.0.0.1 >nul {uninstall}& del /f /q "%POTATO_PROGRAM%" >nul 2>nul)){clean_up}""#
+            r#"/d /v:off /s /c "(for /l %i in (1,1,120) do @if exist "%POTATO_PROGRAM%" (ping -n 2 127.0.0.1 >nul {uninstall}& del /f /q "%POTATO_PROGRAM%" >nul 2>nul)) & (for /l %i in (1,1,120) do @if exist "%POTATO_OLD%" (del /f /q "%POTATO_OLD%" >nul 2>nul & if exist "%POTATO_OLD%" ping -n 2 127.0.0.1 >nul)){clean_up}""#
         ))
         .env("POTATO_PROGRAM", program)
+        .env("POTATO_OLD", folder.join(old))
         .env("NoDefaultCurrentDirectoryInExePath", "1")
         .current_dir(system)
         .creation_flags(CREATE_NO_WINDOW)
@@ -248,6 +263,16 @@ mod tests {
     }
 
     #[test]
+    fn usb_devices_go_back_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vm = installed(dir.path());
+        vm.config.usb_devices = vec![r"USB\VID_1234&PID_5678\1".into()];
+        vm.config.save(dir.path()).unwrap();
+        vm.config.usb_devices.clear();
+        assert!(delete_files(&vm).is_err() && vm.disk().exists());
+    }
+
+    #[test]
     fn files_of_the_user_stay() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("PotatoVM");
@@ -296,7 +321,12 @@ mod tests {
     #[test]
     fn knows_a_folder_that_is_only_for_the_program() {
         let dir = tempfile::tempdir().unwrap();
-        for name in PROGRAMS {
+        for name in [
+            "potato.exe",
+            "potato.old.exe",
+            "potato.old2.exe",
+            "potato.new.exe",
+        ] {
             fs::write(dir.path().join(name), "program").unwrap();
             assert!(is_own_folder(dir.path()));
         }
@@ -307,12 +337,21 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn the_program_goes_away() {
+        use std::os::windows::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("a & b (100%) ^ ü");
         fs::create_dir(&folder).unwrap();
         let program = folder.join("potato.exe");
         fs::write(&program, "program").unwrap();
         fs::write(folder.join("other.exe"), "other").unwrap();
+        // An old version that still runs for a moment.
+        let old = folder.join("potato.old.exe");
+        fs::write(&old, "old").unwrap();
+        let running = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&old)
+            .unwrap();
         delete_later(&program).unwrap();
         for _ in 0..100 {
             if !program.exists() {
@@ -320,6 +359,15 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        assert!(!program.exists() && folder.join("other.exe").exists());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(running);
+        for _ in 0..100 {
+            if !old.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!program.exists() && !old.exists());
+        assert!(folder.join("other.exe").exists());
     }
 }

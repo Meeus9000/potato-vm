@@ -14,7 +14,7 @@ use crate::{
     Config,
     config::AUTO,
     graphics::{self, Display, Graphics},
-    network,
+    network, qmp, usb,
 };
 
 const SYSTEM: &str = "qemu-system-x86_64";
@@ -22,6 +22,9 @@ const IMG: &str = "qemu-img";
 /// Enough for one 3840x2160 image. The device's own default is 16 MB.
 const VIDEO_MEMORY_MB: u32 = 64;
 const FLASH_SIZE: u64 = 4 * 1024 * 1024;
+/// Ports of each kind, USB 2 and USB 3. QEMU's default is 4, and macOS uses at
+/// most 15 ports of a controller. See `config::MAX_USB_DEVICES`.
+const USB_PORTS: u32 = 7;
 
 /// A QEMU installation.
 #[derive(Debug, Clone)]
@@ -218,9 +221,25 @@ pub fn arguments(config: &Config, files: &Files) -> Result<Vec<OsString>> {
         add("-netdev", network);
     }
     add("-device", "virtio-net-pci,netdev=net0".into());
-    add("-device", "qemu-xhci,id=usb".into());
+    add(
+        "-device",
+        format!("qemu-xhci,id=usb,p2={USB_PORTS},p3={USB_PORTS}"),
+    );
     add("-device", "usb-kbd,bus=usb.0".into());
     add("-device", "usb-tablet,bus=usb.0".into());
+    // The scripts that install and wipe macOS must not see the user's drives.
+    if files.installer.is_none() {
+        // QEMU waits for a device that is not plugged in, and takes it later.
+        for (vendor, product) in config.usb_devices.iter().filter_map(|id| usb::model(id)) {
+            let id = qmp::usb_id(vendor, product);
+            add(
+                "-device",
+                format!(
+                    "usb-host,id={id},bus=usb.0,vendorid={vendor:#06x},productid={product:#06x}"
+                ),
+            );
+        }
+    }
     add("-vga", "none".into());
     match &files.display {
         Display::Accelerated { rom } => {
@@ -446,6 +465,29 @@ mod tests {
     }
 
     #[test]
+    fn adds_usb_devices() {
+        let (_dir, args) = build(&Config::default());
+        assert!(args.contains(&"qemu-xhci,id=usb,p2=7,p3=7".into()));
+        assert!(!args.join(" ").contains("usb-host"));
+
+        let (_dir, args) = build(&Config {
+            usb_devices: vec![
+                r"USB\VID_FFFF&PID_FFFE\my,serial".into(),
+                r"USB\VID_FFFF&PID_000A\5&1&0&3".into(),
+            ],
+            ..Config::default()
+        });
+        let devices: Vec<_> = args.iter().filter(|a| a.starts_with("usb-host")).collect();
+        assert_eq!(
+            devices,
+            [
+                "usb-host,id=usb-ffff-fffe,bus=usb.0,vendorid=0xffff,productid=0xfffe",
+                "usb-host,id=usb-ffff-000a,bus=usb.0,vendorid=0xffff,productid=0x000a",
+            ]
+        );
+    }
+
+    #[test]
     fn records_only_when_allowed() {
         for (graphics, sound, microphone, expected) in [
             (graphics::REIMS_VGPU, true, false, vec!["streams=1"]),
@@ -515,7 +557,7 @@ mod tests {
             display: Display::Basic,
             installer: None,
         };
-        let config = Config::default();
+        let mut config = Config::default();
         let without = arguments(&config, &files).unwrap();
         files.installer = Some(Installer {
             recovery: Some("recovery.qcow2".into()),
@@ -525,6 +567,9 @@ mod tests {
         let same = without.iter().zip(&with).take_while(|(a, b)| a == b);
         assert_eq!(without[same.count()], "-pidfile");
         assert!(with.contains(&"virtio-blk-pci,drive=recovery".into()));
+
+        config.usb_devices = vec![r"USB\VID_FFFF&PID_FFFE\1".into()];
+        assert_eq!(arguments(&config, &files).unwrap(), with);
     }
 
     #[test]

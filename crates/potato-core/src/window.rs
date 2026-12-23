@@ -103,8 +103,9 @@ impl Window {
         true
     }
 
-    /// Asks the user what closing the window should do.
-    pub fn ask_to_close(&self, name: &str) -> Close {
+    /// Asks the user what closing the window should do. A temporary Mac is deleted
+    /// then, so there is nothing to save.
+    pub fn ask_to_close(&self, name: &str, temporary: bool) -> Close {
         use windows_sys::{
             Win32::{
                 System::LibraryLoader::{GetProcAddress, LoadLibraryW},
@@ -129,15 +130,24 @@ impl Window {
         const FORCE: i32 = 101;
 
         let title = wide(name);
-        let question = wide("Close macOS?");
+        let question = wide(if temporary {
+            "Close this temporary Mac?"
+        } else {
+            "Close macOS?"
+        });
         // The text after the line break is smaller, and explains the button.
         let shut_down = wide("Shut down\nmacOS closes your apps and lets you save your work.");
-        let force = wide("Force close\nTurns the VM off at once. Unsaved work is lost.");
+        let force = wide(if temporary {
+            "Close and delete\nEverything in this Mac is gone for good."
+        } else {
+            "Force close\nTurns the VM off at once. Unsaved work is lost."
+        });
         let buttons =
             [(SHUT_DOWN, &shut_down), (FORCE, &force)].map(|(id, text)| TASKDIALOG_BUTTON {
                 nButtonID: id,
                 pszButtonText: text.as_ptr(),
             });
+        let buttons = &buttons[usize::from(temporary)..];
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: self.0,
@@ -149,7 +159,7 @@ impl Window {
             pszMainInstruction: question.as_ptr(),
             cButtons: buttons.len() as u32,
             pButtons: buttons.as_ptr(),
-            nDefaultButton: SHUT_DOWN,
+            nDefaultButton: buttons[0].nButtonID,
             ..Default::default()
         };
         let mut chosen = 0;
@@ -173,6 +183,13 @@ impl Window {
             SHUT_DOWN => Close::ShutDown,
             FORCE => Close::Force,
             _ if shown => Close::Cancel,
+            _ if temporary => {
+                let text = "Close and delete this temporary Mac?";
+                match self.message(name, text, MB_OKCANCEL | MB_ICONQUESTION) {
+                    IDOK => Close::Force,
+                    _ => Close::Cancel,
+                }
+            }
             _ if self.message(name, "Shut down macOS?", MB_OKCANCEL | MB_ICONQUESTION) == IDOK => {
                 Close::ShutDown
             }
@@ -438,7 +455,7 @@ impl Window {
         false
     }
 
-    pub fn ask_to_close(&self, _name: &str) -> Close {
+    pub fn ask_to_close(&self, _name: &str, _temporary: bool) -> Close {
         Close::Cancel
     }
 

@@ -23,6 +23,7 @@ use crate::{
     qemu::{self, Files, Installer, Qemu},
     qmp::Qmp,
     sharing::{self, Switches},
+    temporary, usb,
     window::{Close, Window},
 };
 
@@ -88,7 +89,12 @@ impl Vm {
         if !self.config.accelerated() {
             return Ok(None);
         }
-        Graphics::open(&self.home).map(Some)
+        // A temporary Mac uses the files of the data folder that it is in.
+        let home = match self.home.parent() {
+            Some(parent) if temporary::is_temporary(&self.home) => parent,
+            _ => &self.home,
+        };
+        Graphics::open(home).map(Some)
     }
 
     /// The QEMU that runs this VM. Accelerated graphics brings its own.
@@ -112,9 +118,93 @@ impl Vm {
         if config.accelerated() {
             Graphics::open(&self.home)?;
         }
+        self.save_settings(config)
+    }
+
+    /// Lets macOS use a USB device of this PC, at once if the VM runs. The caller
+    /// switches the device's driver.
+    pub fn give_usb(&mut self, id: &str) -> Result<()> {
+        let mut qmp = self.check_usb(id)?;
+        let (vendor, product) = usb::model(id).context("this is not a USB device")?;
+        let known = self.config.usb_devices.iter().any(|it| same_id(it, id));
+        let result = match &mut qmp {
+            Some(qmp) => qmp.add_usb(vendor, product),
+            None => Ok(()),
+        }
+        .and_then(|()| self.save_usb(|devices| add_usb(devices, id)));
+        if result.is_err() && !known && qmp.take().is_some() {
+            // A late answer could still come on the old connection.
+            if let Ok(Some(mut qmp)) = self.try_connect() {
+                let _ = qmp.remove_usb(vendor, product);
+            }
+        }
+        result
+    }
+
+    /// Whether `give_usb` would work, to find out before the driver changes.
+    pub fn can_give_usb(&self, id: &str) -> Result<()> {
+        self.check_usb(id).map(drop)
+    }
+
+    fn check_usb(&self, id: &str) -> Result<Option<Qmp>> {
+        let mut config = Config::load(&self.home)?;
+        add_usb(&mut config.usb_devices, id);
+        config.validate()?;
+        if temporary::running(self).is_some() {
+            bail!("a temporary Mac gets no USB devices; close it first");
+        }
+        let mut qmp = self.connect_for_usb()?;
+        // See `qemu::arguments`.
+        if let Some(qmp) = &mut qmp
+            && has_script(qmp)?
+        {
+            bail!("macOS is being installed or wiped; when it is done, restart the VM first");
+        }
+        Ok(qmp)
+    }
+
+    /// Changes only the USB devices, as another window may have changed the rest.
+    fn save_usb(&mut self, change: impl Fn(&mut Vec<String>)) -> Result<()> {
+        let mut config = Config::load(&self.home)?;
+        change(&mut config.usb_devices);
+        config.save(&self.home)?;
+        self.config.usb_devices = config.usb_devices;
+        Ok(())
+    }
+
+    /// Saves settings, apart from the USB devices: another window may have moved
+    /// one since these settings were read.
+    pub fn save_settings(&mut self, mut config: Config) -> Result<()> {
+        if self.home.join(crate::config::FILE_NAME).exists() {
+            config.usb_devices = Config::load(&self.home)?.usb_devices;
+        }
         config.save(&self.home)?;
         self.config = config;
         Ok(())
+    }
+
+    /// Takes a USB device back from macOS. QEMU has closed it when this returns,
+    /// so the caller can switch its driver.
+    pub fn take_back_usb(&mut self, id: &str) -> Result<()> {
+        let model = usb::model(id).context("this is not a USB device")?;
+        // Another device of this model can be the one that macOS uses.
+        let other = |it: &String| usb::model(it) == Some(model) && !same_id(it, id);
+        if !self.config.usb_devices.iter().any(other)
+            && let Some(mut qmp) = self.connect_for_usb()?
+        {
+            qmp.remove_usb(model.0, model.1)?;
+        }
+        self.save_usb(|devices| devices.retain(|it| !same_id(it, id)))
+    }
+
+    /// Returns `None` only when the VM is off, as a VM that is too busy to answer
+    /// can still use the device.
+    fn connect_for_usb(&self) -> Result<Option<Qmp>> {
+        let qmp = self.try_connect()?;
+        if qmp.is_none() && self.disk().exists() && in_use(&self.disk()) {
+            bail!("the VM does not answer; try again");
+        }
+        Ok(qmp)
     }
 
     pub(crate) fn ensure_stopped(&self) -> Result<()> {
@@ -268,6 +358,9 @@ impl Vm {
     /// Switches the macOS windows to full screen or back. Returns whether it is
     /// in full screen now.
     pub fn toggle_full_screen(&self) -> Result<bool> {
+        if let Some(temporary) = temporary::running(self) {
+            return temporary.toggle_full_screen();
+        }
         if self.status()? == Status::Stopped {
             bail!("the VM is not running");
         }
@@ -297,6 +390,14 @@ impl Vm {
 
     /// Looks after a VM that just started, until it is off.
     pub fn watch(&self) -> Result<()> {
+        // While a temporary Mac is made, its VM starts and stops once.
+        let ready = temporary::is_ready(&self.home);
+        let result = self.watch_until_off();
+        temporary::delete_when_closed(self, ready);
+        result
+    }
+
+    fn watch_until_off(&self) -> Result<()> {
         let ports = network::ports(self.config.control_port);
         let switches = Arc::new(Switches::default());
         let (vm, process, shared) = (self.clone(), self.process(), switches.clone());
@@ -349,11 +450,12 @@ impl Vm {
     }
 
     fn close(&self, window: &Window) {
-        let result = match window.ask_to_close(&self.config.name) {
-            Close::ShutDown => self.shut_down(),
-            Close::Force => self.force_stop(),
-            Close::Cancel => Ok(()),
-        };
+        let result =
+            match window.ask_to_close(&self.config.name, temporary::is_temporary(&self.home)) {
+                Close::ShutDown => self.shut_down(),
+                Close::Force => self.force_stop(),
+                Close::Cancel => Ok(()),
+            };
         if let Err(error) = result {
             window.show_error(&self.config.name, &format!("{error:#}"));
         }
@@ -467,6 +569,24 @@ impl Vm {
     }
 }
 
+fn add_usb(devices: &mut Vec<String>, id: &str) {
+    if !devices.iter().any(|it| same_id(it, id)) {
+        devices.push(id.into());
+    }
+}
+
+/// Windows does not tell upper and lower case apart in instance IDs.
+fn same_id(one: &str, other: &str) -> bool {
+    one.eq_ignore_ascii_case(other)
+}
+
+/// Whether the VM runs to install or wipe macOS.
+fn has_script(qmp: &mut Qmp) -> Result<bool> {
+    let drives = qmp.execute("query-block")?;
+    let mut drives = drives.as_array().into_iter().flatten();
+    Ok(drives.any(|drive| drive["device"] == "script"))
+}
+
 /// Whether another program has the file open. QEMU does not lock disks on
 /// Windows, and two VMs that write to one disk destroy it.
 pub fn in_use(path: &Path) -> bool {
@@ -496,6 +616,9 @@ fn detach(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qmp::tests::recording_server;
+    use serde_json::Value;
+    use std::sync::mpsc::Receiver;
 
     fn vm(home: &Path) -> Vm {
         Vm {
@@ -533,6 +656,124 @@ mod tests {
         vm.config.control_port = listener.local_addr().unwrap().port();
         thread::spawn(move || drop(listener.accept()));
         assert_eq!(vm.status().unwrap(), Status::Stopped);
+    }
+
+    const USB: &str = r"USB\VID_FFFF&PID_FFFE\5&1&0&3";
+
+    /// The replies start with those that make the connection.
+    fn running_vm(home: &Path, replies: &'static [&'static str]) -> (Vm, Receiver<Value>) {
+        let mut vm = vm(home);
+        let (port, requests) = recording_server(replies);
+        vm.config.control_port = port;
+        // The ports after a random one can be out of range.
+        vm.config.private_network = false;
+        (vm, requests)
+    }
+
+    #[test]
+    fn gives_and_takes_back_usb_devices_while_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vm = vm(dir.path());
+        vm.config.control_port = 1;
+        vm.give_usb(USB).unwrap();
+        vm.give_usb(&USB.to_lowercase()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().usb_devices, [USB]);
+        // QEMU could not tell these two apart.
+        let twin = r"USB\VID_FFFF&PID_FFFE\2";
+        assert!(vm.give_usb(twin).is_err());
+        assert!(vm.give_usb("keyboard").is_err());
+        vm.take_back_usb(twin).unwrap();
+        assert_eq!(vm.config.usb_devices, [USB]);
+        vm.take_back_usb(USB).unwrap();
+        vm.take_back_usb(USB).unwrap();
+        assert!(Config::load(dir.path()).unwrap().usb_devices.is_empty());
+    }
+
+    #[test]
+    fn settings_and_usb_devices_do_not_undo_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut one = vm(dir.path());
+        one.config.control_port = 1;
+        let mut other = one.clone();
+        one.give_usb(USB).unwrap();
+        let mut config = other.config.clone();
+        config.memory_mb = 6144;
+        other.save_settings(config).unwrap();
+        assert_eq!(other.config.usb_devices, [USB]);
+        one.take_back_usb(USB).unwrap();
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!((config.memory_mb, config.usb_devices.len()), (6144, 0));
+    }
+
+    #[test]
+    fn gives_a_usb_device_to_a_running_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vm, requests) = running_vm(
+            dir.path(),
+            &[
+                r#"{"QMP":{}}"#,
+                r#"{"return":{}}"#,
+                r#"{"return":[{"device":"macos"}]}"#,
+                r#"{"return":{}}"#,
+            ],
+        );
+        vm.give_usb(USB).unwrap();
+        assert_eq!(requests.iter().nth(2).unwrap()["execute"], "device_add");
+        assert_eq!(Config::load(dir.path()).unwrap().usb_devices, [USB]);
+    }
+
+    #[test]
+    fn takes_a_usb_device_back_from_a_running_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vm, requests) = running_vm(
+            dir.path(),
+            &[
+                r#"{"QMP":{}}"#,
+                r#"{"return":{}}"#,
+                "{\"return\":{}}\n{\"event\":\"DEVICE_DELETED\",\"data\":{\"device\":\"usb-ffff-fffe\"}}",
+            ],
+        );
+        vm.config.usb_devices = vec![USB.into()];
+        vm.take_back_usb(USB).unwrap();
+        assert_eq!(requests.iter().nth(1).unwrap()["execute"], "device_del");
+        assert!(Config::load(dir.path()).unwrap().usb_devices.is_empty());
+    }
+
+    #[test]
+    fn a_refused_usb_change_keeps_the_settings() {
+        const NOPE: &str = r#"{"error":{"class":"GenericError","desc":"nope"}}"#;
+        const NO_DRIVES: &str = r#"{"return":[]}"#;
+        const SCRIPT: &str = r#"{"return":[{"device":"script"}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        for replies in [
+            &[r#"{"QMP":{}}"#, r#"{"return":{}}"#, NO_DRIVES, NOPE][..],
+            &[r#"{"QMP":{}}"#, r#"{"return":{}}"#, SCRIPT],
+        ] {
+            let (mut vm, _requests) = running_vm(dir.path(), replies);
+            assert!(vm.give_usb(USB).is_err());
+            assert!(vm.config.usb_devices.is_empty());
+        }
+        assert!(!dir.path().join(crate::config::FILE_NAME).exists());
+
+        let (mut vm, _requests) =
+            running_vm(dir.path(), &[r#"{"QMP":{}}"#, r#"{"return":{}}"#, NOPE]);
+        vm.config.usb_devices = vec![USB.into()];
+        assert!(vm.take_back_usb(USB).is_err());
+        assert_eq!(vm.config.usb_devices, [USB]);
+        assert!(!dir.path().join(crate::config::FILE_NAME).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_silent_vm_can_still_use_a_usb_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vm = vm(dir.path());
+        vm.config.control_port = 1;
+        vm.config.usb_devices = vec![USB.into()];
+        fs::write(vm.disk(), b"QFI\xfb data").unwrap();
+        let _open = File::open(vm.disk()).unwrap();
+        assert!(vm.take_back_usb(USB).is_err());
+        assert_eq!(vm.config.usb_devices, [USB]);
     }
 
     #[test]

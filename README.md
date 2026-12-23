@@ -24,6 +24,9 @@ A small terminal app, written in Rust, that runs a macOS virtual machine on Wind
 - Give macOS a private network that reaches the internet, but not your PC or home network
 - Share a folder and copied text with macOS, and turn each off at once when you test software that you do not trust
 - Hear macOS through your PC's speakers, and let it use your microphone if you want
+- Start a temporary Mac that is like new and deletes itself when you close it
+- Use USB devices of your PC in macOS
+- Update itself from the menu
 - Keep all settings in one readable file
 
 ## Requirements
@@ -47,7 +50,7 @@ Open PowerShell and run this:
 irm https://raw.githubusercontent.com/Meeus9000/potato-vm/main/install.ps1 | iex
 ```
 
-It downloads the [latest release](https://github.com/Meeus9000/potato-vm/releases/latest) into your user folder, without administrator rights. Run it again to update. You can read [the script](install.ps1) first.
+It downloads the [latest release](https://github.com/Meeus9000/potato-vm/releases/latest) into your user folder, without administrator rights. Choose **Update** in the menu to get a newer version later. You can read [the script](install.ps1) first.
 
 Then type `potato` to open the menu. Choose **Install, wipe or uninstall** and **Install macOS**. Potato VM downloads and sets up everything it needs, and starts Apple's installer.
 
