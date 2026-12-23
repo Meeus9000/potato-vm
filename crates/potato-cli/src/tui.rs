@@ -914,7 +914,11 @@ mod tests {
         choose(&mut app, Setting::Displays);
         for (key, displays) in [
             (KeyCode::Right, 2),
-            (KeyCode::Right, 2),
+            (KeyCode::Right, 3),
+            (KeyCode::Right, 4),
+            (KeyCode::Right, 4),
+            (KeyCode::Left, 3),
+            (KeyCode::Left, 2),
             (KeyCode::Left, 1),
             (KeyCode::Left, 1),
         ] {

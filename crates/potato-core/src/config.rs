@@ -30,7 +30,8 @@ pub const RESOLUTIONS: [&str; 11] = [
     "3840x2160",
 ];
 
-pub const MAX_DISPLAYS: u32 = 2;
+/// The most that reims-vgpu can show.
+pub const MAX_DISPLAYS: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -158,7 +159,7 @@ impl Config {
             bail!("resolution must be one of {}", RESOLUTIONS.join(", "));
         }
         if !(1..=MAX_DISPLAYS).contains(&self.displays) {
-            bail!("displays must be 1 or {MAX_DISPLAYS}");
+            bail!("displays must be 1 to {MAX_DISPLAYS}");
         }
         if self.control_port == 0 || self.ssh_port == Some(0) {
             bail!("ports must not be 0");
@@ -224,7 +225,7 @@ mod tests {
             "control_port = 65535",
             "resolution = '1000x1000'",
             "displays = 0",
-            "displays = 3",
+            "displays = 5",
         ] {
             fs::write(dir.path().join(FILE_NAME), text).unwrap();
             assert!(Config::load(dir.path()).is_err(), "accepted: {text}");

@@ -427,16 +427,16 @@ mod tests {
     }
 
     #[test]
-    fn adds_a_second_display() {
+    fn adds_more_displays() {
         let config = Config {
-            displays: 2,
+            displays: 4,
             ..Config::default()
         };
         assert!(
             build(&config)
                 .1
                 .join(" ")
-                .contains("resolution=1920x1080,displays=2")
+                .contains("resolution=1920x1080,displays=4")
         );
         let basic = Config {
             graphics: graphics::BASIC.into(),

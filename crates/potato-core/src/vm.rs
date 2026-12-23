@@ -28,8 +28,8 @@ use crate::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
-/// The windows of two displays open right after each other.
-const SECOND_WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
+/// The windows of all displays open right after each other.
+const MORE_WINDOWS_TIMEOUT: Duration = Duration::from_secs(3);
 const MENU_CLOSES: Duration = Duration::from_millis(700);
 const POLL: Duration = Duration::from_millis(200);
 /// Longer than this app ever keeps the connection, which is while it types.
@@ -251,11 +251,16 @@ impl Vm {
         }
         self.start_watching()
             .context("the VM runs, but its window and network have no helper")?;
-        if self.config.full_screen && self.config.accelerated() {
+        let more_displays = self.config.displays > 1 && !with_script;
+        if self.config.accelerated() && (self.config.full_screen || more_displays) {
             // The VM runs either way, so a window problem is not a failed start.
-            let _ = self
-                .windows()
-                .and_then(|windows| Window::set_all_full_screen(&windows, true));
+            let _ = self.windows().and_then(|windows| {
+                Window::fan_out(&windows);
+                if self.config.full_screen {
+                    Window::set_all_full_screen(&windows, true)?;
+                }
+                Ok(())
+            });
         }
         Ok(())
     }
@@ -370,7 +375,7 @@ impl Vm {
                 .map(Window::all_of_process)
                 .unwrap_or_default();
             if windows.len() >= self.config.displays as usize
-                || !windows.is_empty() && start.elapsed() >= SECOND_WINDOW_TIMEOUT
+                || !windows.is_empty() && start.elapsed() >= MORE_WINDOWS_TIMEOUT
             {
                 return Ok(windows);
             }

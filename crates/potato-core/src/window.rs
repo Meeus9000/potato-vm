@@ -196,6 +196,34 @@ impl Window {
         self.style() & WS_CAPTION != WS_CAPTION
     }
 
+    /// Moves apart windows that hide each other completely, given front to back.
+    pub fn fan_out(windows: &[Self]) {
+        let corners: Vec<_> = windows.iter().map(Self::corner).collect();
+        for (window, (corner, steps)) in windows.iter().zip(corners.iter().zip(steps(&corners))) {
+            if steps > 0 {
+                window.put_at(corner.0 + steps * STEP, corner.1 + steps * STEP);
+            }
+        }
+    }
+
+    /// The top left corner of the window.
+    fn corner(&self) -> (i32, i32) {
+        use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+        let mut place = RECT::default();
+        // SAFETY: the call accepts any window handle, and only fills `place`.
+        unsafe { GetWindowRect(self.0, &mut place) };
+        (place.left, place.top)
+    }
+
+    fn put_at(&self, x: i32, y: i32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: the call accepts any window handle.
+        unsafe { SetWindowPos(self.0, std::ptr::null_mut(), x, y, 0, 0, flags) };
+    }
+
     /// Switches windows, given front to back, to full screen or back. Each one
     /// gets a screen of its own; when there are too few, the rest stay windows.
     pub fn set_all_full_screen(windows: &[Self], on: bool) -> Result<()> {
@@ -228,9 +256,7 @@ impl Window {
     fn move_to(&self, screen: Screen) {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetMonitorInfoW, MONITORINFO},
-            UI::WindowsAndMessaging::{
-                SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-            },
+            UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow},
         };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -241,15 +267,7 @@ impl Window {
             if GetMonitorInfoW(screen as _, &mut info) != 0 {
                 // A maximized window would stay where it is.
                 ShowWindow(self.0, SW_RESTORE);
-                SetWindowPos(
-                    self.0,
-                    std::ptr::null_mut(),
-                    info.rcWork.left,
-                    info.rcWork.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                self.put_at(info.rcWork.left, info.rcWork.top);
             }
         }
     }
@@ -305,6 +323,25 @@ impl Window {
         // SAFETY: the call accepts any window handle.
         unsafe { GetWindowLongW(self.0, GWL_STYLE) as u32 }
     }
+}
+
+/// How far apart windows are that opened in the same place. It leaves the title
+/// of each one visible.
+#[cfg(windows)]
+const STEP: i32 = 40;
+
+/// How many steps down and to the right each window goes, given the corners of
+/// the windows front to back. The one in front goes furthest, so it hides the
+/// others the least.
+fn steps(corners: &[(i32, i32)]) -> Vec<i32> {
+    corners
+        .iter()
+        .enumerate()
+        .map(|(index, corner)| {
+            let behind = &corners[index + 1..];
+            behind.iter().filter(|other| *other == corner).count() as i32
+        })
+        .collect()
 }
 
 /// The handle of a screen of this PC.
@@ -389,6 +426,8 @@ impl Window {
         false
     }
 
+    pub fn fan_out(_windows: &[Self]) {}
+
     pub fn set_all_full_screen(_windows: &[Self], _on: bool) -> Result<()> {
         anyhow::bail!("full screen needs Windows")
     }
@@ -411,11 +450,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_do_not_hide_each_other() {
+        assert_eq!(steps(&[(5, 5)]), [0]);
+        assert_eq!(steps(&[(5, 5), (5, 5), (-9, 5), (5, 5)]), [2, 1, 0, 0]);
+    }
+
+    #[test]
     fn each_window_gets_its_own_screen() {
         use Place::{Here, Nowhere, On};
         assert_eq!(places(&[1], &[1, 2]), [Here]);
         assert_eq!(places(&[1, 2], &[1, 2]), [Here, Here]);
         assert_eq!(places(&[2, 2], &[1, 2]), [Here, On(1)]);
         assert_eq!(places(&[1, 1], &[1]), [Here, Nowhere]);
+        assert_eq!(
+            places(&[1, 1, 2, 1], &[1, 2, 3]),
+            [Here, On(3), Here, Nowhere]
+        );
     }
 }

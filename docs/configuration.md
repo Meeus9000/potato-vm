@@ -42,7 +42,7 @@ Potato VM keeps its files in `PotatoVM` inside your user folder. Set `POTATO_VM_
 | `accelerator` | `auto` | Value for QEMU's `-accel`; `auto` uses `whpx`, and `tcg` works without virtualization but is very slow |
 | `graphics` | `reims-vgpu` | `reims-vgpu` for acceleration, `vmware-svga` for the slow basic display, or another QEMU display device |
 | `resolution` | `1920x1080` | Screen size of macOS; see below |
-| `displays` | `1` | Screens of macOS, 1 or 2; 2 needs `reims-vgpu` |
+| `displays` | `1` | Screens of macOS, 1 to 4; more than one needs `reims-vgpu` |
 | `full_screen` | `false` | Start in full screen |
 | `clean_start` | `true` | Skip the boot menu, and show only `name` in the title of the window |
 | `skip_setup` | `false` | Make a user when macOS is installed or wiped, instead of Apple's setup |
@@ -141,11 +141,11 @@ Each start with acceleration uses the QEMU from that archive, and adds the macOS
 
 macOS runs in a window of the graphics card. While it has the keyboard, shortcuts such as Alt+Tab go to macOS; press Ctrl+Alt+Win to give them back to Windows. The Windows key is the Command key. If the chosen resolution does not fit on the screen, the window and macOS use a smaller size. You can resize the window.
 
-## Two displays
+## More displays
 
-Set **Displays** to 2 in the settings, or set `displays`, to give macOS a second screen. It opens a second window, which you can put on another monitor. Drag apps from one screen to the other, and arrange the screens in System Settings > Displays. Both start with the same `resolution`; resize a window to change its own. macOS always has one display while it is installed or wiped.
+Set **Displays** in the settings, or set `displays`, to give macOS up to four screens. Each opens a window of its own, which you can put on another monitor. Drag apps from one screen to another, and arrange the screens in System Settings > Displays. All start with the same `resolution`; resize a window to change its own. More displays are more work for your PC. macOS always has one display while it is installed or wiped.
 
-In full screen, each window fills a monitor of its own. With only one monitor, one of them stays a window. This needs `reims-vgpu`.
+In full screen, each window fills a monitor of its own. When there are more displays than monitors, the rest stay windows, behind the ones in full screen. This needs `reims-vgpu`.
 
 ## Full screen
 
