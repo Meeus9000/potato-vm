@@ -11,7 +11,7 @@ use anyhow::Result;
 use potato_core::{
     Status, Vm,
     check::{self, Check, Level},
-    config::{Config, MIN_MEMORY_MB, RESOLUTIONS},
+    config::{Config, MAX_DISPLAYS, MIN_MEMORY_MB, RESOLUTIONS},
     graphics::{BASIC, REIMS_VGPU},
     install, sharing,
     snapshot::{self, Snapshot},
@@ -46,6 +46,7 @@ const SETTINGS: [(&str, &[Setting]); 6] = [
     (
         "Display",
         &[
+            Setting::Displays,
             Setting::Resolution,
             Setting::FullScreen,
             Setting::CleanStart,
@@ -68,6 +69,7 @@ enum Setting {
     Memory,
     Cores,
     Graphics,
+    Displays,
     Resolution,
     FullScreen,
     CleanStart,
@@ -93,6 +95,15 @@ impl Setting {
             Self::Memory => ("Memory", format!("{} MB", config.memory_mb), ""),
             Self::Cores => ("Cores", config.cpu_cores.to_string(), ""),
             Self::Graphics => ("Graphics", config.graphics.clone(), ""),
+            Self::Displays => (
+                "Displays",
+                config.displays.to_string(),
+                match (config.displays, config.accelerated()) {
+                    (1, _) => "",
+                    (_, true) => "one window for each",
+                    (_, false) => "works only with reims-vgpu",
+                },
+            ),
             Self::Resolution => ("Resolution", config.resolution.clone(), ""),
             Self::FullScreen => ("Start in full screen", switch(config.full_screen), ""),
             Self::CleanStart => (
@@ -483,6 +494,10 @@ impl App {
                 config.cpu_cores = (config.cpu_cores + 1).min(most);
             }
             Setting::Cores => config.cpu_cores = config.cpu_cores.saturating_sub(1).max(1),
+            Setting::Displays if increase => {
+                config.displays = (config.displays + 1).min(MAX_DISPLAYS);
+            }
+            Setting::Displays => config.displays = config.displays.saturating_sub(1).max(1),
             Setting::Resolution => {
                 let now = RESOLUTIONS
                     .iter()
@@ -896,6 +911,16 @@ mod tests {
             app.selected
                 .select(Setting::all().position(|other| other == setting));
         };
+        choose(&mut app, Setting::Displays);
+        for (key, displays) in [
+            (KeyCode::Right, 2),
+            (KeyCode::Right, 2),
+            (KeyCode::Left, 1),
+            (KeyCode::Left, 1),
+        ] {
+            app.key(key);
+            assert_eq!(Config::load(&dir).unwrap().displays, displays);
+        }
         choose(&mut app, Setting::Resolution);
         app.key(KeyCode::Right);
         assert_eq!(Config::load(&dir).unwrap().resolution, "1920x1200");

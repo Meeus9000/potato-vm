@@ -224,11 +224,15 @@ pub fn arguments(config: &Config, files: &Files) -> Result<Vec<OsString>> {
     add("-vga", "none".into());
     match &files.display {
         Display::Accelerated { rom } => {
-            let device = format!(
+            let mut device = format!(
                 "reims-graphics-pci,romfile={},resolution={}",
                 escape(rom)?,
                 config.resolution
             );
+            // An installation is a single window, also for the scripts that run in it.
+            if config.displays > 1 && files.installer.is_none() {
+                device += &format!(",displays={}", config.displays);
+            }
             add("-device", device);
             // The card opens its own window.
             add("-display", "none".into());
@@ -419,6 +423,26 @@ mod tests {
         assert!(text.contains("-smp 4,sockets=1,cores=4,threads=1"));
         assert!(text.contains("-display none"));
         assert!(!text.contains("vmware-svga"));
+        assert!(!text.contains("displays="));
+    }
+
+    #[test]
+    fn adds_a_second_display() {
+        let config = Config {
+            displays: 2,
+            ..Config::default()
+        };
+        assert!(
+            build(&config)
+                .1
+                .join(" ")
+                .contains("resolution=1920x1080,displays=2")
+        );
+        let basic = Config {
+            graphics: graphics::BASIC.into(),
+            ..config
+        };
+        assert!(!build(&basic).1.join(" ").contains("displays="));
     }
 
     #[test]

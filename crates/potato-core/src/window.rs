@@ -16,7 +16,7 @@ pub enum Close {
 #[cfg(windows)]
 const QUESTION: &str = "Turn off the VM?";
 
-/// The visible main window of a process.
+/// A visible main window of a process.
 #[cfg(windows)]
 pub struct Window(windows_sys::Win32::Foundation::HWND);
 
@@ -26,7 +26,8 @@ unsafe impl Send for Window {}
 
 #[cfg(windows)]
 impl Window {
-    pub fn of_process(process: u32) -> Option<Self> {
+    /// The visible windows of a process without its dialogs, front to back.
+    pub fn all_of_process(process: u32) -> Vec<Self> {
         Self::find(process, false)
     }
 
@@ -41,8 +42,8 @@ impl Window {
         owner == process
     }
 
-    /// Finds the main window of a process, or a dialog that it shows.
-    fn find(process: u32, dialog: bool) -> Option<Self> {
+    /// Finds the main windows of a process, or the dialogs that it shows.
+    fn find(process: u32, dialog: bool) -> Vec<Self> {
         use windows_sys::{
             Win32::{
                 Foundation::{HWND, LPARAM},
@@ -53,7 +54,7 @@ impl Window {
         struct Search {
             process: u32,
             dialog: bool,
-            window: HWND,
+            windows: Vec<Window>,
         }
         unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> BOOL {
             // SAFETY: `search` points to the struct below, which outlives the call.
@@ -65,8 +66,7 @@ impl Window {
                     && IsWindowVisible(window) != 0
                     && Window(window).is_dialog() == search.dialog
                 {
-                    search.window = window;
-                    return 0;
+                    search.windows.push(Window(window));
                 }
             }
             1
@@ -74,11 +74,11 @@ impl Window {
         let mut search = Search {
             process,
             dialog,
-            window: std::ptr::null_mut(),
+            windows: Vec::new(),
         };
         // SAFETY: EnumWindows only uses the callback and the struct until it returns.
         unsafe { EnumWindows(Some(visit), &raw mut search as LPARAM) };
-        (!search.window.is_null()).then_some(Self(search.window))
+        search.windows
     }
 
     fn is_dialog(&self) -> bool {
@@ -92,7 +92,9 @@ impl Window {
     /// Answers reims-vgpu's own question with Cancel. Returns whether it was open.
     pub fn cancel_question(process: u32) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-        let Some(dialog) = Self::find(process, true).filter(|dialog| dialog.title() == QUESTION)
+        let Some(dialog) = Self::find(process, true)
+            .into_iter()
+            .find(|dialog| dialog.title() == QUESTION)
         else {
             return false;
         };
@@ -194,7 +196,65 @@ impl Window {
         self.style() & WS_CAPTION != WS_CAPTION
     }
 
-    pub fn set_full_screen(&self, on: bool) -> Result<()> {
+    /// Switches windows, given front to back, to full screen or back. Each one
+    /// gets a screen of its own; when there are too few, the rest stay windows.
+    pub fn set_all_full_screen(windows: &[Self], on: bool) -> Result<()> {
+        if !on {
+            return windows.iter().try_for_each(|it| it.set_full_screen(false));
+        }
+        let screens = screens();
+        let now: Vec<_> = windows.iter().map(Self::screen).collect();
+        // Back to front, so the front window keeps the keyboard.
+        for (window, place) in windows.iter().zip(places(&now, &screens)).rev() {
+            match place {
+                Place::Here => window.set_full_screen(true)?,
+                Place::On(screen) => {
+                    window.move_to(screen);
+                    window.set_full_screen(true)?;
+                }
+                Place::Nowhere => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The screen that shows most of the window.
+    fn screen(&self) -> Screen {
+        use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+        // SAFETY: the call accepts any window handle.
+        unsafe { MonitorFromWindow(self.0, MONITOR_DEFAULTTONEAREST) as Screen }
+    }
+
+    fn move_to(&self, screen: Screen) {
+        use windows_sys::Win32::{
+            Graphics::Gdi::{GetMonitorInfoW, MONITORINFO},
+            UI::WindowsAndMessaging::{
+                SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+            },
+        };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the calls accept any handle, and `info` says its own size.
+        unsafe {
+            if GetMonitorInfoW(screen as _, &mut info) != 0 {
+                // A maximized window would stay where it is.
+                ShowWindow(self.0, SW_RESTORE);
+                SetWindowPos(
+                    self.0,
+                    std::ptr::null_mut(),
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    fn set_full_screen(&self, on: bool) -> Result<()> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GWL_STYLE, SW_MAXIMIZE, SW_RESTORE, SetForegroundWindow, SetWindowLongW, ShowWindow,
             WS_CAPTION, WS_THICKFRAME,
@@ -247,6 +307,65 @@ impl Window {
     }
 }
 
+/// The handle of a screen of this PC.
+type Screen = isize;
+
+/// Where a window goes to full screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Here,
+    On(Screen),
+    Nowhere,
+}
+
+/// Gives each window a screen of its own, given the screens they are on now.
+/// The first window on a screen stays there.
+fn places(now: &[Screen], screens: &[Screen]) -> Vec<Place> {
+    let mut free = screens.iter().filter(|screen| !now.contains(screen));
+    now.iter()
+        .enumerate()
+        .map(|(index, screen)| {
+            if !now[..index].contains(screen) {
+                Place::Here
+            } else {
+                free.next().map_or(Place::Nowhere, |free| Place::On(*free))
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn screens() -> Vec<Screen> {
+    use windows_sys::{
+        Win32::{
+            Foundation::{LPARAM, RECT},
+            Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+        },
+        core::BOOL,
+    };
+    unsafe extern "system" fn visit(
+        screen: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        screens: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `screens` points to the list below, which outlives the call.
+        unsafe { (*(screens as *mut Vec<Screen>)).push(screen as Screen) };
+        1
+    }
+    let mut screens: Vec<Screen> = Vec::new();
+    // SAFETY: the call only uses the callback and the list until it returns.
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(visit),
+            &raw mut screens as LPARAM,
+        )
+    };
+    screens
+}
+
 /// Text the way Windows expects it, with a zero at the end.
 #[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
@@ -258,8 +377,8 @@ pub struct Window;
 
 #[cfg(not(windows))]
 impl Window {
-    pub fn of_process(_process: u32) -> Option<Self> {
-        None
+    pub fn all_of_process(_process: u32) -> Vec<Self> {
+        Vec::new()
     }
 
     pub fn is_in_front(_process: u32) -> bool {
@@ -270,7 +389,7 @@ impl Window {
         false
     }
 
-    pub fn set_full_screen(&self, _on: bool) -> Result<()> {
+    pub fn set_all_full_screen(_windows: &[Self], _on: bool) -> Result<()> {
         anyhow::bail!("full screen needs Windows")
     }
 
@@ -285,4 +404,18 @@ impl Window {
     }
 
     pub fn show_error(&self, _name: &str, _text: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_window_gets_its_own_screen() {
+        use Place::{Here, Nowhere, On};
+        assert_eq!(places(&[1], &[1, 2]), [Here]);
+        assert_eq!(places(&[1, 2], &[1, 2]), [Here, Here]);
+        assert_eq!(places(&[2, 2], &[1, 2]), [Here, On(1)]);
+        assert_eq!(places(&[1, 1], &[1]), [Here, Nowhere]);
+    }
 }

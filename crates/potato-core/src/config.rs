@@ -30,6 +30,8 @@ pub const RESOLUTIONS: [&str; 11] = [
     "3840x2160",
 ];
 
+pub const MAX_DISPLAYS: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -45,6 +47,9 @@ pub struct Config {
     pub graphics: String,
     /// Screen size of macOS, one of [`RESOLUTIONS`].
     pub resolution: String,
+    /// How many screens macOS has, each in its own window. More than one needs
+    /// reims-vgpu.
+    pub displays: u32,
     /// Start with the macOS window in full screen.
     pub full_screen: bool,
     /// Skip the boot menu, and show only `name` in the title of the window.
@@ -93,6 +98,7 @@ impl Default for Config {
             accelerator: AUTO.into(),
             graphics: graphics::REIMS_VGPU.into(),
             resolution: "1920x1080".into(),
+            displays: 1,
             full_screen: false,
             clean_start: true,
             skip_setup: false,
@@ -150,6 +156,9 @@ impl Config {
         }
         if !RESOLUTIONS.contains(&self.resolution.as_str()) {
             bail!("resolution must be one of {}", RESOLUTIONS.join(", "));
+        }
+        if !(1..=MAX_DISPLAYS).contains(&self.displays) {
+            bail!("displays must be 1 or {MAX_DISPLAYS}");
         }
         if self.control_port == 0 || self.ssh_port == Some(0) {
             bail!("ports must not be 0");
@@ -214,6 +223,8 @@ mod tests {
             "ssh_port = 4457",
             "control_port = 65535",
             "resolution = '1000x1000'",
+            "displays = 0",
+            "displays = 3",
         ] {
             fs::write(dir.path().join(FILE_NAME), text).unwrap();
             assert!(Config::load(dir.path()).is_err(), "accepted: {text}");

@@ -28,6 +28,8 @@ use crate::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
+/// The windows of two displays open right after each other.
+const SECOND_WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
 const MENU_CLOSES: Duration = Duration::from_millis(700);
 const POLL: Duration = Duration::from_millis(200);
 /// Longer than this app ever keeps the connection, which is while it types.
@@ -252,13 +254,13 @@ impl Vm {
         if self.config.full_screen && self.config.accelerated() {
             // The VM runs either way, so a window problem is not a failed start.
             let _ = self
-                .window()
-                .and_then(|window| window.set_full_screen(true));
+                .windows()
+                .and_then(|windows| Window::set_all_full_screen(&windows, true));
         }
         Ok(())
     }
 
-    /// Switches the macOS window to full screen or back. Returns whether it is
+    /// Switches the macOS windows to full screen or back. Returns whether it is
     /// in full screen now.
     pub fn toggle_full_screen(&self) -> Result<bool> {
         if self.status()? == Status::Stopped {
@@ -267,9 +269,9 @@ impl Vm {
         if !self.config.accelerated() {
             bail!("press Ctrl+Alt+F in the macOS window");
         }
-        let window = self.window()?;
-        let on = !window.is_full_screen();
-        window.set_full_screen(on)?;
+        let windows = self.windows()?;
+        let on = !windows.iter().any(Window::is_full_screen);
+        Window::set_all_full_screen(&windows, on)?;
         Ok(on)
     }
 
@@ -313,16 +315,21 @@ impl Vm {
     /// should do, and keeps the VM's name as its title. QEMU sets its own title
     /// whenever it takes or releases the keyboard.
     fn watch_window(&self) -> Result<()> {
-        self.window()?;
+        self.windows()?;
         let process = self.process().context("the VM is not running")?;
         let asking = Arc::new(AtomicBool::new(false));
         let mut seen = Instant::now();
         while seen.elapsed() < WINDOW_TIMEOUT {
-            if let Some(window) = Window::of_process(process) {
-                seen = Instant::now();
-                if self.config.clean_start {
+            let mut windows = Window::all_of_process(process);
+            if self.config.clean_start {
+                for window in &windows {
                     window.set_title(&self.config.name);
                 }
+            }
+            if !windows.is_empty() {
+                seen = Instant::now();
+                // The one in front, which is the one that the user closed.
+                let window = windows.swap_remove(0);
                 if Window::cancel_question(process) && !asking.swap(true, Ordering::Relaxed) {
                     let (vm, asking) = (self.clone(), asking.clone());
                     thread::spawn(move || {
@@ -353,14 +360,21 @@ impl Vm {
         text.trim().parse().ok()
     }
 
-    /// The macOS window, which opens shortly after QEMU starts.
-    fn window(&self) -> Result<Window> {
-        let deadline = Instant::now() + WINDOW_TIMEOUT;
+    /// The macOS windows, front to back. They open shortly after QEMU starts,
+    /// and there are fewer than the settings say when those changed since.
+    fn windows(&self) -> Result<Vec<Window>> {
+        let start = Instant::now();
         loop {
-            if let Some(window) = self.process().and_then(Window::of_process) {
-                return Ok(window);
+            let windows = self
+                .process()
+                .map(Window::all_of_process)
+                .unwrap_or_default();
+            if windows.len() >= self.config.displays as usize
+                || !windows.is_empty() && start.elapsed() >= SECOND_WINDOW_TIMEOUT
+            {
+                return Ok(windows);
             }
-            if Instant::now() >= deadline {
+            if start.elapsed() >= WINDOW_TIMEOUT {
                 bail!("cannot find the macOS window");
             }
             thread::sleep(POLL);
