@@ -29,4 +29,5 @@ mod window;
 pub mod wipe;
 
 pub use config::Config;
+pub use host::modern_terminal;
 pub use vm::{Status, Vm};

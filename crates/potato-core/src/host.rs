@@ -49,6 +49,25 @@ pub fn free_disk_gb(_folder: &Path) -> Option<u64> {
     None
 }
 
+/// Whether this runs in a terminal such as Windows Terminal, which has all block
+/// characters. The older console window lacks some of them.
+#[cfg(windows)]
+pub fn modern_terminal() -> bool {
+    use windows_sys::Win32::{
+        System::Console::GetConsoleWindow, UI::WindowsAndMessaging::GetClassNameW,
+    };
+    let mut name = [0; 64];
+    // SAFETY: the length is that of the buffer, and a missing window has no name.
+    let length = unsafe { GetClassNameW(GetConsoleWindow(), name.as_mut_ptr(), name.len() as i32) };
+    // Windows gives programs in another terminal a hidden window of this kind.
+    String::from_utf16_lossy(&name[..length.max(0) as usize]) == "PseudoConsoleWindow"
+}
+
+#[cfg(not(windows))]
+pub fn modern_terminal() -> bool {
+    true
+}
+
 /// Whether Windows Hypervisor Platform is installed and running.
 #[cfg(windows)]
 pub fn hypervisor_available() -> bool {

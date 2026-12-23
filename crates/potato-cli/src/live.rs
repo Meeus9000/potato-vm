@@ -1,8 +1,11 @@
 //! The panel next to the menu that shows what the VM uses of this PC.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::LazyLock, time::Duration};
 
-use potato_core::stats::{Load, Stats};
+use potato_core::{
+    modern_terminal,
+    stats::{Load, Stats},
+};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -18,6 +21,8 @@ const MENU_WIDTH: u16 = 38;
 const HISTORY: usize = 400;
 /// A disk that does almost nothing must not fill its graph.
 const LEAST_SPEED: u64 = 10 << 20;
+/// Block characters divide each row into this many steps.
+const STEPS: u64 = 8;
 const READ: Color = Color::Cyan;
 const WRITE: Color = Color::Magenta;
 const MEMORY: Color = Color::LightBlue;
@@ -156,35 +161,33 @@ fn draw_title(frame: &mut Frame, area: Rect, name: Span<'static>, value: Line<'s
 
 /// The first bar is at the right edge.
 fn draw_graph(frame: &mut Frame, area: Rect, bars: impl Iterator<Item = (u64, Color)>, max: u64) {
-    // Each row has eight steps. The lowest one always shows, as a base line.
-    let least = max.div_ceil(u64::from(area.height.max(1)) * 8);
-    let bars =
-        bars.map(|(value, color)| SparklineBar::from(value.max(least)).style(Style::from(color)));
+    static SMOOTH: LazyLock<bool> = LazyLock::new(modern_terminal);
+    let highest = u64::from(area.height.max(1)) * STEPS;
+    let bars = bars.map(|(value, color)| {
+        SparklineBar::from(steps(value, max, highest, *SMOOTH)).style(Style::from(color))
+    });
     let graph = Sparkline::default()
         .data(bars)
-        .max(max)
-        .bar_set(bar_set())
+        .max(highest)
         .direction(RenderDirection::RightToLeft);
+    // The older console can only draw half and full blocks.
+    let graph = if *SMOOTH {
+        graph
+    } else {
+        graph.bar_set(bar::Set {
+            one_eighth: "_",
+            ..bar::NINE_LEVELS
+        })
+    };
     frame.render_widget(graph, area);
 }
 
-/// The older Windows console has no font with all eight steps of a bar.
-fn bar_set() -> bar::Set<'static> {
-    let modern = ["WT_SESSION", "TERM_PROGRAM"];
-    if modern.iter().any(|name| std::env::var_os(name).is_some()) {
-        return bar::NINE_LEVELS;
-    }
-    bar::Set {
-        full: bar::FULL,
-        seven_eighths: bar::FULL,
-        three_quarters: bar::HALF,
-        five_eighths: bar::HALF,
-        half: bar::HALF,
-        three_eighths: bar::HALF,
-        one_quarter: "_",
-        one_eighth: "_",
-        empty: " ",
-    }
+/// The height of a bar. The lowest step always shows, as a base line.
+fn steps(value: u64, max: u64, highest: u64, smooth: bool) -> u64 {
+    let least = if smooth { 1 } else { STEPS / 2 };
+    let part = value.min(max) as f64 / max.max(1) as f64;
+    let steps = (part * (highest / least) as f64).round() as u64 * least;
+    steps.max(1)
 }
 
 fn filled(part: f64, width: u16) -> Line<'static> {
@@ -294,6 +297,19 @@ mod tests {
         }
         assert!(areas(Rect::new(0, 0, 70, 20)).1.is_none());
         assert_eq!(areas(Rect::new(0, 0, 80, 16)).1.unwrap().width, 42);
+    }
+
+    #[test]
+    fn bars_fit_the_terminal() {
+        assert_eq!(steps(0, 100, 80, true), 1);
+        assert_eq!(steps(33, 100, 80, true), 26);
+        assert_eq!(steps(500, 100, 80, true), 80);
+        // The older console gets the base line, and halves of rows.
+        for value in 0..=100 {
+            let steps = steps(value, 100, 80, false);
+            assert!(steps == 1 || steps.is_multiple_of(4), "{value}: {steps}");
+        }
+        assert_eq!(steps(33, 100, 80, false), 28);
     }
 
     #[test]
