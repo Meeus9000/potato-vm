@@ -81,6 +81,52 @@ pub fn free_disk_gb(_folder: &Path) -> Option<u64> {
     None
 }
 
+/// The time on the clock of this PC, in a form that sorts and fits a file name.
+#[cfg(windows)]
+pub fn local_time() -> String {
+    use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+    let mut now = SYSTEMTIME::default();
+    // SAFETY: the call only fills the struct.
+    unsafe { GetLocalTime(&mut now) };
+    format!(
+        "{}-{:02}-{:02} {:02}.{:02}.{:02}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    )
+}
+
+#[cfg(not(windows))]
+pub fn local_time() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap_or_default().as_secs().to_string()
+}
+
+/// The user's Videos folder, wherever they moved it.
+#[cfg(windows)]
+pub fn videos() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Videos, KF_FLAG_CREATE, SHGetKnownFolderPath},
+    };
+    let mut text = std::ptr::null_mut();
+    // SAFETY: on success, `text` ends with a zero. It must be freed in any case.
+    unsafe {
+        let flags = KF_FLAG_CREATE as u32;
+        let result = SHGetKnownFolderPath(&FOLDERID_Videos, flags, std::ptr::null_mut(), &mut text);
+        let path = (result >= 0).then(|| {
+            let length = (0..).take_while(|at| *text.add(*at) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(text, length)).into()
+        });
+        CoTaskMemFree(text.cast());
+        path
+    }
+}
+
+#[cfg(not(windows))]
+pub fn videos() -> Option<std::path::PathBuf> {
+    std::env::home_dir().map(|home| home.join("Videos"))
+}
+
 /// Whether this runs in a terminal such as Windows Terminal, which has all block
 /// characters. The older console window lacks some of them.
 #[cfg(windows)]

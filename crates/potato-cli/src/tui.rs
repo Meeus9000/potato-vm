@@ -16,6 +16,7 @@ use crate::{
 use anyhow::Result;
 use potato_core::{
     Status, Vm,
+    capture::{self, Recording},
     check::{self, Check, Level},
     config::{Config, MAX_DISPLAYS, MIN_MEMORY_MB, RESOLUTIONS},
     graphics::{BASIC, REIMS_VGPU},
@@ -38,11 +39,12 @@ use ratatui::{
     widgets::{Block, Clear, List, ListState, Paragraph, Wrap},
 };
 
-const MENU: [&str; 12] = [
+const MENU: [&str; 13] = [
     "Start",
     "Shut down",
     "Force stop",
     "Full screen",
+    "Screenshot or video",
     "USB devices",
     "Snapshots",
     "Free up space",
@@ -207,6 +209,7 @@ impl Setting {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Menu,
+    Capture,
     Usb,
     Snapshots,
     Settings,
@@ -224,6 +227,9 @@ enum Task {
     ShutDown,
     ForceStop,
     FullScreen,
+    /// Of one screen, or of all.
+    Screenshot(Option<usize>),
+    OpenCaptures,
     Temporary {
         automatic: bool,
     },
@@ -280,6 +286,12 @@ struct App {
     selected: ListState,
     status: Result<Status, String>,
     live: Live,
+    recording: Option<Recording>,
+    /// How many screens macOS shows, and which one to capture. 0 is all.
+    screens: usize,
+    capture: usize,
+    /// The message stays when the status changes, as at the end of a video.
+    keep_message: bool,
     usb: Vec<UsbDevice>,
     snapshots: Vec<Snapshot>,
     checks: Vec<Check>,
@@ -313,6 +325,14 @@ pub fn run(vm: Vm) -> io::Result<()> {
     let mut terminal = ratatui::init();
     let result = app.run(&mut terminal, &receiver);
     ratatui::restore();
+    // A video needs its last part to play.
+    if let Some(recording) = app.recording.take() {
+        recording.stop();
+        match recording.wait() {
+            Ok(text) => println!("{text}"),
+            Err(error) => println!("{error:#}"),
+        }
+    }
     if let Some(text) = app.farewell {
         println!("{text}");
     }
@@ -362,6 +382,10 @@ impl App {
             selected: ListState::default().with_selected(Some(0)),
             status: Ok(Status::Stopped),
             live: Live::default(),
+            recording: None,
+            screens: 0,
+            capture: 0,
+            keep_message: false,
             usb: Vec::new(),
             snapshots: Vec::new(),
             checks: Vec::new(),
@@ -387,6 +411,7 @@ impl App {
             for update in updates.try_iter() {
                 self.apply(update);
             }
+            self.look_after_recording();
             terminal.draw(|frame| self.draw(frame))?;
             if event::poll(Duration::from_millis(100))?
                 && let Event::Key(key) = event::read()?
@@ -406,8 +431,11 @@ impl App {
         match update {
             Update::Status(status) => {
                 // The last message described the old status.
-                if status != self.status && !self.busy {
+                if status != self.status && !self.busy && !std::mem::take(&mut self.keep_message) {
                     self.message = Ok(String::new());
+                }
+                if self.screen == Screen::Capture && self.recording.is_none() {
+                    self.count_screens();
                 }
                 self.status = status;
             }
@@ -484,6 +512,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.selected.select_next(),
             _ => match self.screen {
                 Screen::Menu if key == KeyCode::Enter => self.choose(),
+                Screen::Capture => self.capture_key(key),
                 Screen::Usb => self.usb_key(key),
                 Screen::Snapshots => self.snapshot_key(key),
                 Screen::Settings => self.settings_key(key),
@@ -545,28 +574,32 @@ impl App {
             }
             Some(3) => self.spawn(Task::FullScreen),
             Some(4) => {
+                self.open(Screen::Capture);
+                self.count_screens();
+            }
+            Some(5) => {
                 self.open(Screen::Usb);
                 self.spawn(Task::ListUsb);
             }
-            Some(5) => {
+            Some(6) => {
                 self.open(Screen::Snapshots);
                 self.snapshots.clear();
                 self.spawn(Task::ListSnapshots);
             }
-            Some(6) => self.spawn(Task::MeasureSpace),
-            Some(7) => self.open(Screen::Settings),
-            Some(8) => self.open(Screen::MacOs),
-            Some(9) => {
+            Some(7) => self.spawn(Task::MeasureSpace),
+            Some(8) => self.open(Screen::Settings),
+            Some(9) => self.open(Screen::MacOs),
+            Some(10) => {
                 self.open(Screen::Checks);
                 self.checks.clear();
                 self.spawn(Task::Check);
             }
-            Some(10) => {
+            Some(11) => {
                 self.open(Screen::Log);
                 let temporary = temporary::running(&self.vm);
                 self.log = temporary.as_ref().unwrap_or(&self.vm).log_tail(200);
             }
-            Some(11) => self.spawn(Task::Update),
+            Some(12) => self.spawn(Task::Update),
             _ => {}
         }
     }
@@ -607,6 +640,68 @@ impl App {
                 return;
             }
         });
+    }
+
+    /// macOS can turn on or off while the capture screen is open.
+    fn count_screens(&mut self) {
+        self.screens = capture::count(&self.vm);
+        if self.capture > self.screens || self.screens == 1 {
+            self.capture = 0;
+        }
+    }
+
+    fn capture_key(&mut self, key: KeyCode) {
+        self.count_screens();
+        let screen = (self.capture > 0).then_some(self.capture);
+        match (self.selected.selected(), key) {
+            (Some(0), KeyCode::Enter) => self.spawn(Task::Screenshot(screen)),
+            (Some(1), KeyCode::Enter) => match &self.recording {
+                Some(recording) => recording.stop(),
+                None => match Recording::start(&self.vm, screen) {
+                    Ok(recording) => {
+                        self.recording = Some(recording);
+                        self.message = Ok("Recording. You can use macOS and this menu.".into());
+                    }
+                    Err(error) => self.message = Err(format!("{error:#}")),
+                },
+            },
+            (Some(2), KeyCode::Left) => self.capture = self.capture.saturating_sub(1),
+            (Some(2), KeyCode::Right) if self.screens > 1 => {
+                self.capture = (self.capture + 1).min(self.screens);
+            }
+            (Some(3), KeyCode::Enter) => self.spawn(Task::OpenCaptures),
+            _ => {}
+        }
+    }
+
+    /// Shows where the video is once it ended, also by itself.
+    fn look_after_recording(&mut self) {
+        if let Some(recording) = self.recording.take_if(|it| it.is_finished()) {
+            self.message = recording.wait().map_err(|error| format!("{error:#}"));
+            self.keep_message = true;
+        }
+    }
+
+    fn capture_lines(&self) -> Vec<Line<'static>> {
+        let video = match &self.recording {
+            None => Line::from("Record a video"),
+            Some(recording) => Line::from(vec![
+                Span::from("Stop recording         "),
+                Span::from(format!("● {}", clock(recording.time()))).red(),
+            ]),
+        };
+        let screen = match (self.capture, self.screens) {
+            (_, 0) => "macOS is off".into(),
+            (_, 1) => "macOS has one".into(),
+            (0, count) => format!("< all {count} >  a file for each"),
+            (screen, count) => format!("< {screen} of {count} >  counted from the left"),
+        };
+        vec![
+            Line::from("Take a screenshot"),
+            video,
+            Line::from(format!("{:<22} {screen}", "Screen")),
+            Line::from("Open the folder"),
+        ]
     }
 
     fn usb_key(&mut self, key: KeyCode) {
@@ -828,6 +923,10 @@ impl App {
                     self.live.draw(frame, area);
                 }
             }
+            Screen::Capture => {
+                let items = self.capture_lines();
+                self.draw_list(frame, body, "Screenshot or video", items);
+            }
             Screen::Usb => {
                 let items = self
                     .usb
@@ -900,6 +999,7 @@ impl App {
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), message);
         let keys = match self.screen {
             Screen::Menu => "↑↓ move   Enter select   Q quit",
+            Screen::Capture => "↑↓ move   Enter select   ←→ choose the screen   Esc back",
             Screen::Usb => {
                 "↑↓ move   Enter give or take back   W back to Windows   R look again   Esc back"
             }
@@ -932,8 +1032,12 @@ impl App {
             Err(_) => (Color::Red, "Not responding".to_owned()),
         };
         let config = &self.vm.config;
+        let mut first = vec![Span::from("● ").fg(color), Span::from(status)];
+        if let Some(recording) = &self.recording {
+            first.push(Span::from(format!("   ● Recording {}", clock(recording.time()))).red());
+        }
         let lines = vec![
-            Line::from(vec![Span::from("● ").fg(color), Span::from(status)]),
+            Line::from(first),
             Line::from(format!(
                 "{} MB memory   {} cores   {}   {}",
                 config.memory_mb,
@@ -1000,6 +1104,12 @@ impl App {
     }
 }
 
+/// Minutes and seconds, as on a video player.
+fn clock(time: Duration) -> String {
+    let seconds = time.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 /// What the presets screen offers. The first line picks for the user.
 fn presets() -> [(&'static str, Share); 4] {
     let pc = Pc::this();
@@ -1064,6 +1174,8 @@ fn perform(vm: &Vm, task: Task, sender: &Sender<Update>) -> Result<String> {
                 "Full screen is off.".into()
             });
         }
+        Task::Screenshot(screen) => return capture::screenshot(vm, screen),
+        Task::OpenCaptures => return capture::open_folder(),
         Task::Check => {
             let checks = check::run(vm);
             let ready = checks.iter().all(|check| check.level != Level::Error);
@@ -1211,7 +1323,7 @@ mod tests {
             ("Already installed", "DELETES"),
         ] {
             app.open(Screen::Menu);
-            app.selected.select(Some(8));
+            app.selected.select(Some(9));
             app.key(KeyCode::Enter);
             let text = screen(&mut app);
             assert!(text.contains(title) && text.contains("Cancel"), "{text}");
@@ -1238,7 +1350,7 @@ mod tests {
     #[test]
     fn freeing_space_asks_first_and_keeps_the_menu_open() {
         let mut app = app(std::path::Path::new("data"));
-        app.selected.select(Some(6));
+        app.selected.select(Some(7));
         assert!(screen(&mut app).contains("> Free up space"));
         app.apply(Update::Question("Free it up?".into(), Task::FreeSpace));
         assert!(screen(&mut app).contains("Free it up?"));
@@ -1436,6 +1548,33 @@ mod tests {
             assert_eq!(app.vm.config, before);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn captures_the_chosen_screen() {
+        let mut app = app(std::path::Path::new("data"));
+        app.selected.select(Some(4));
+        app.key(KeyCode::Enter);
+        assert!(app.screen == Screen::Capture);
+        let text = screen(&mut app);
+        assert!(text.contains("Take a screenshot") && text.contains("macOS is off"));
+        // There is nothing to record yet.
+        app.key(KeyCode::Down);
+        app.key(KeyCode::Enter);
+        assert!(app.recording.is_none());
+        assert!(screen(&mut app).contains("nothing to see"));
+        for (capture, screens, expected) in [
+            (0, 1, "macOS has one"),
+            (0, 3, "< all 3 >"),
+            (2, 3, "< 2 of 3 >"),
+        ] {
+            (app.capture, app.screens) = (capture, screens);
+            assert!(screen(&mut app).contains(expected));
+        }
+        // The chosen screen is gone.
+        app.count_screens();
+        assert_eq!(app.capture, 0);
+        assert_eq!(clock(Duration::from_secs(605)), "10:05");
     }
 
     #[test]

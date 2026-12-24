@@ -142,6 +142,21 @@ The panel next to the menu shows what macOS uses of this PC, once a second. It n
 - **Memory** is the part of this PC's memory that the VM takes. It soon reaches the amount in your settings, because macOS uses free memory to be faster, and goes a little above it, because the graphics card needs some too. Windows gets it back when macOS shuts down.
 - **Read** and **Write** show how fast the VM reads and writes files on this PC.
 
+## Screenshots and videos
+
+**Screenshot or video** in the menu saves what macOS shows, without the frame of its window:
+
+- **Take a screenshot** saves a PNG picture.
+- **Record a video** saves an MP4 video with the sound of macOS, at 30 pictures a second. Choose **Stop recording** to end it. You can use macOS and the rest of the menu in the meantime. Your microphone and the sound of other programs are not in it.
+- **Screen** is for a macOS with more than one. Take all of them, with a file for each, or only one. They are counted from the left, as their windows are on your desktop.
+- **Open the folder** shows the files. They are in `Potato VM` in your Videos folder.
+
+`potato screenshot` and `potato record` do the same; add `--screen 2` for only the second screen. Press Ctrl+C to stop recording, or add `--seconds 30`.
+
+Other windows can cover the macOS window, but it must not be minimized: a screenshot does not work then, and a video shows the last picture until you open the window again. The files are as large as the window, so use full screen for the best quality. If you change the size of the window while it records, the video keeps its first size.
+
+An hour of video can take several GB. The recording ends by itself when macOS turns off, when you close the menu, and when the drive has less than 3 GB left. A video cannot be played if the PC loses power while it records. Recording sound needs Windows 10 version 2004 or newer.
+
 ## Free up space
 
 The disk file grows when macOS writes, but it keeps its size when you delete something in macOS. To make it smaller:
@@ -301,6 +316,8 @@ All ports accept connections only from the same PC. Any program running on that 
 | `potato stop` | Ask macOS to shut down |
 | `potato stop --force` | Turn the VM off at once |
 | `potato fullscreen` | Switch the macOS window to full screen or back |
+| `potato screenshot` | Save a picture of the macOS screens |
+| `potato record` | Record a video of the macOS screens until you press Ctrl+C |
 | `potato usb list` | List the USB devices of this PC |
 | `potato usb give <number>` | Give a USB device to macOS |
 | `potato usb return <number>` | Give it back to Windows |

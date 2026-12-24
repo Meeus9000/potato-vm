@@ -19,6 +19,8 @@ uuid.workspace = true
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]

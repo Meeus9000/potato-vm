@@ -3,6 +3,7 @@
 //! This crate has no user interface, so other front ends can reuse it.
 
 mod archive;
+pub mod capture;
 pub mod check;
 pub mod components;
 pub mod config;

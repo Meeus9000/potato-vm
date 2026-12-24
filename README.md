@@ -24,6 +24,7 @@ A small terminal app, written in Rust, that runs a macOS virtual machine on Wind
 - Pick how much of your PC macOS gets with a preset, or let the app choose the best one
 - Choose the screen resolution, and switch to full screen at any time
 - Give macOS up to four displays
+- Take screenshots of macOS and record videos of it with sound, of one display or all of them
 - Give macOS a private network that reaches the internet, but not your PC or home network
 - Share a folder and copied text with macOS, and turn each off at once when you test software that you do not trust
 - Hear macOS through your PC's speakers, and let it use your microphone if you want

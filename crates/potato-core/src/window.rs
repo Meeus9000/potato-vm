@@ -23,6 +23,9 @@ pub struct Window(windows_sys::Win32::Foundation::HWND);
 // SAFETY: Windows accepts a window handle on every thread.
 #[cfg(windows)]
 unsafe impl Send for Window {}
+// SAFETY: as above, and the handle never changes.
+#[cfg(windows)]
+unsafe impl Sync for Window {}
 
 #[cfg(windows)]
 impl Window {
@@ -79,6 +82,16 @@ impl Window {
         // SAFETY: EnumWindows only uses the callback and the struct until it returns.
         unsafe { EnumWindows(Some(visit), &raw mut search as LPARAM) };
         search.windows
+    }
+
+    pub fn handle(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    pub fn exists(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        // SAFETY: the call accepts any window handle, also of a closed window.
+        unsafe { IsWindow(self.0) != 0 }
     }
 
     fn is_dialog(&self) -> bool {
@@ -224,7 +237,7 @@ impl Window {
     }
 
     /// The top left corner of the window.
-    fn corner(&self) -> (i32, i32) {
+    pub fn corner(&self) -> (i32, i32) {
         use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
         let mut place = RECT::default();
         // SAFETY: the call accepts any window handle, and only fills `place`.
@@ -433,6 +446,14 @@ pub struct Window;
 impl Window {
     pub fn all_of_process(_process: u32) -> Vec<Self> {
         Vec::new()
+    }
+
+    pub fn corner(&self) -> (i32, i32) {
+        (0, 0)
+    }
+
+    pub fn exists(&self) -> bool {
+        false
     }
 
     pub fn is_in_front(_process: u32) -> bool {

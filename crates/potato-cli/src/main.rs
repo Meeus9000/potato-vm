@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use potato_core::{
     Status, Vm,
+    capture::{self, Recording},
     check::{self, Level},
     components, config, graphics, install, opencore, snapshot, space, temporary, uninstall,
     update::{self, Version},
@@ -95,6 +96,21 @@ enum Action {
     },
     /// Switch the macOS window to full screen or back
     Fullscreen,
+    /// Save a picture of the macOS screens in your Videos folder
+    Screenshot {
+        /// Only this screen, counted from the left; all of them when left out
+        #[arg(long)]
+        screen: Option<usize>,
+    },
+    /// Record a video of the macOS screens until you press Ctrl+C
+    Record {
+        /// Only this screen, counted from the left; all of them when left out
+        #[arg(long)]
+        screen: Option<usize>,
+        /// Stop by itself after this time
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
     /// Use USB devices of this PC in macOS
     #[command(subcommand)]
     Usb(UsbAction),
@@ -471,6 +487,18 @@ fn run(vm: &mut Vm, action: Action) -> Result<()> {
         Action::Fullscreen => {
             let on = vm.toggle_full_screen()?;
             println!("Full screen is {}", if on { "on" } else { "off" });
+        }
+        Action::Screenshot { screen } => println!("{}", capture::screenshot(vm, screen)?),
+        Action::Record { screen, seconds } => {
+            let recording = Recording::start(vm, screen)?;
+            println!("Recording. Press Ctrl+C to stop.");
+            while !recording.is_finished() {
+                if seconds.is_some_and(|most| recording.time().as_secs() >= most) {
+                    recording.stop();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            println!("{}", recording.wait()?);
         }
         Action::Usb(action) => match action {
             UsbAction::List => {
