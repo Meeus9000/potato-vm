@@ -25,6 +25,38 @@ pub fn memory() -> Option<(u64, u64)> {
     None
 }
 
+/// Processor cores, without the extra threads that some of them have.
+#[cfg(windows)]
+pub fn processor_cores() -> Option<u32> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformation, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    };
+    let size = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let mut bytes = 0;
+    // SAFETY: the first call only asks for the length, and the buffer of the
+    // second one has at least that many bytes.
+    let entries = unsafe {
+        GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes);
+        let mut entries: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
+            vec![std::mem::zeroed(); (bytes as usize).div_ceil(size)];
+        if GetLogicalProcessorInformation(entries.as_mut_ptr(), &mut bytes) == 0 {
+            return None;
+        }
+        entries.truncate(bytes as usize / size);
+        entries
+    };
+    let cores = entries
+        .iter()
+        .filter(|entry| entry.Relationship == RelationProcessorCore)
+        .count();
+    (cores > 0).then_some(cores as u32)
+}
+
+#[cfg(not(windows))]
+pub fn processor_cores() -> Option<u32> {
+    None
+}
+
 /// Free space on the drive that holds a folder, in GB.
 #[cfg(windows)]
 pub fn free_disk_gb(folder: &Path) -> Option<u64> {

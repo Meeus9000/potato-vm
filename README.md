@@ -21,6 +21,7 @@ A small terminal app, written in Rust, that runs a macOS virtual machine on Wind
 - Refuse to start or copy a disk that another program is using
 - Build the OpenCore bootloader folder, with the fixes that AMD processors need
 - Use your GPU to speed up macOS, through [reims-vgpu](https://github.com/steelbrain/reims-vgpu)
+- Pick how much of your PC macOS gets with a preset, or let the app choose the best one
 - Choose the screen resolution, and switch to full screen at any time
 - Give macOS up to four displays
 - Give macOS a private network that reaches the internet, but not your PC or home network

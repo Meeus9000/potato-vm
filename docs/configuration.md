@@ -72,6 +72,20 @@ Potato VM keeps its files in `PotatoVM` inside your user folder. Set `POTATO_VM_
 
 **Clean start** in the settings, or `clean_start`, goes straight to the Apple logo and hides the title that QEMU gives its window. Turn it off to see OpenCore's boot menu, for example to start macOS Recovery. The menu always appears while macOS is being installed. If `opencore` is a disk image, set `ShowPicker` in its `config.plist` yourself.
 
+## Presets
+
+**Presets** in the settings chooses the memory and the cores for you:
+
+| Preset | Memory | Cores |
+| --- | --- | --- |
+| **Light** | a quarter of this PC's memory, at most 6 GB | 2 |
+| **Balanced** | three eighths, at most 16 GB | about half of the processor's cores, at most 6 |
+| **Max** | half, at most 32 GB | all cores if each has two threads, otherwise three quarters of them; at most 8 |
+
+macOS always gets at least 4 GB and two cores, so some presets are the same on a small PC. **Best for this PC** picks Max with at least 24 GB of memory and 6 cores, Balanced with at least 16 GB and 4 cores, and Light otherwise. The screen shows the numbers for your PC.
+
+A preset changes nothing else, and you can still change **Memory** and **Cores** yourself afterwards. The change applies the next time the VM starts.
+
 ## Close the macOS window
 
 The X of the macOS window asks what to do:

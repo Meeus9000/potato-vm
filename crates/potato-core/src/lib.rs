@@ -12,6 +12,7 @@ mod host;
 pub mod install;
 pub mod network;
 pub mod opencore;
+pub mod presets;
 pub mod qemu;
 pub mod qmp;
 mod recovery;

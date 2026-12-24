@@ -19,7 +19,9 @@ use potato_core::{
     check::{self, Check, Level},
     config::{Config, MAX_DISPLAYS, MIN_MEMORY_MB, RESOLUTIONS},
     graphics::{BASIC, REIMS_VGPU},
-    install, sharing,
+    install,
+    presets::{Pc, Preset, Share},
+    sharing,
     snapshot::{self, Snapshot},
     space,
     stats::{Monitor, Stats},
@@ -55,7 +57,12 @@ const UPDATE: &str = "Update";
 const SETTINGS: [(&str, &[Setting]); 8] = [
     (
         "Performance",
-        &[Setting::Memory, Setting::Cores, Setting::Graphics],
+        &[
+            Setting::Presets,
+            Setting::Memory,
+            Setting::Cores,
+            Setting::Graphics,
+        ],
     ),
     (
         "Display",
@@ -87,6 +94,8 @@ const SAVED: &str = "Saved. Changes apply the next time the VM starts.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Setting {
+    /// Opens a screen, instead of changing something.
+    Presets,
     Memory,
     Cores,
     Graphics,
@@ -116,6 +125,10 @@ impl Setting {
     fn line(self, config: &Config) -> String {
         if self == Self::TemporaryMac {
             return "Temporary Mac          press Enter   a new Mac that deletes itself".into();
+        }
+        if self == Self::Presets {
+            let now = Pc::this().current(config).map_or("your own", Preset::name);
+            return format!("Presets                press Enter   now: {now}");
         }
         let switch = |on: bool| String::from(if on { "on" } else { "off" });
         let (name, value, hint) = match self {
@@ -180,7 +193,7 @@ impl Setting {
                 ("Skip setup", "on".into(), "makes the user PotatoVM for you")
             }
             Self::SkipSetup => ("Skip setup", "off".into(), "you set up macOS yourself"),
-            Self::TemporaryMac => unreachable!("it has no value"),
+            Self::Presets | Self::TemporaryMac => unreachable!("they have no value"),
             Self::CheckUpdates => (
                 "Look for updates",
                 switch(config.check_updates),
@@ -197,6 +210,7 @@ enum Screen {
     Usb,
     Snapshots,
     Settings,
+    Presets,
     Temporary,
     MacOs,
     Checks,
@@ -462,7 +476,9 @@ impl App {
         match key {
             KeyCode::Char('q') => self.close(),
             KeyCode::Esc if self.screen == Screen::Menu => self.close(),
-            KeyCode::Esc if self.screen == Screen::Temporary => self.open(Screen::Settings),
+            KeyCode::Esc if matches!(self.screen, Screen::Presets | Screen::Temporary) => {
+                self.open(Screen::Settings);
+            }
             KeyCode::Esc => self.open(Screen::Menu),
             KeyCode::Up | KeyCode::Char('k') => self.selected.select_previous(),
             KeyCode::Down | KeyCode::Char('j') => self.selected.select_next(),
@@ -471,6 +487,7 @@ impl App {
                 Screen::Usb => self.usb_key(key),
                 Screen::Snapshots => self.snapshot_key(key),
                 Screen::Settings => self.settings_key(key),
+                Screen::Presets if key == KeyCode::Enter => self.choose_preset(),
                 Screen::Temporary if key == KeyCode::Enter => self.choose_temporary(),
                 Screen::MacOs if key == KeyCode::Enter => self.choose_macos(),
                 _ => {}
@@ -656,6 +673,20 @@ impl App {
         };
     }
 
+    fn choose_preset(&mut self) {
+        let row = self.selected.selected().unwrap_or(0);
+        self.open(Screen::Settings);
+        let Some((name, share)) = presets().get(row).copied() else {
+            return;
+        };
+        let mut config = self.vm.config.clone();
+        share.apply(&mut config);
+        self.message = match self.vm.save_settings(config) {
+            Ok(()) => Ok(format!("{name}: {share}. {SAVED}")),
+            Err(error) => Err(format!("{error:#}")),
+        };
+    }
+
     fn choose_temporary(&mut self) {
         let automatic = match self.selected.selected() {
             Some(0) => true,
@@ -669,11 +700,17 @@ impl App {
     }
 
     fn settings_key(&mut self, key: KeyCode) {
-        let on_temporary = Setting::all().nth(self.selected.selected().unwrap_or(0))
-            == Some(Setting::TemporaryMac);
-        if on_temporary {
+        let Some(setting) = Setting::all().nth(self.selected.selected().unwrap_or(0)) else {
+            return;
+        };
+        let screen = match setting {
+            Setting::Presets => Some(Screen::Presets),
+            Setting::TemporaryMac => Some(Screen::Temporary),
+            _ => None,
+        };
+        if let Some(screen) = screen {
             if key == KeyCode::Enter {
-                self.open(Screen::Temporary);
+                self.open(screen);
             }
             return;
         }
@@ -681,9 +718,6 @@ impl App {
             KeyCode::Left => false,
             KeyCode::Right => true,
             _ => return,
-        };
-        let Some(setting) = Setting::all().nth(self.selected.selected().unwrap_or(0)) else {
-            return;
         };
         let mut config = self.vm.config.clone();
         match setting {
@@ -729,7 +763,7 @@ impl App {
                 };
                 return;
             }
-            Setting::TemporaryMac => return,
+            Setting::Presets | Setting::TemporaryMac => return,
             Setting::FullScreen => config.full_screen = !config.full_screen,
             Setting::CleanStart => config.clean_start = !config.clean_start,
             Setting::Network => config.private_network = !config.private_network,
@@ -820,6 +854,14 @@ impl App {
                 self.draw_list(frame, body, "Snapshots", items);
             }
             Screen::Settings => self.draw_settings(frame, body),
+            Screen::Presets => {
+                let items = presets()
+                    .iter()
+                    .map(|(name, share)| Line::from(format!("{name:<27} {share}")))
+                    .chain([Line::from("Cancel")])
+                    .collect();
+                self.draw_list(frame, body, "Presets", items);
+            }
             Screen::Temporary => {
                 let items = TEMPORARY.map(Line::from).into();
                 self.draw_list(frame, body, "Temporary Mac", items);
@@ -863,7 +905,9 @@ impl App {
             }
             Screen::Snapshots => "↑↓ move   N new   R restore   D delete   Esc back",
             Screen::Settings => "↑↓ move   ←→ change   Esc back",
-            Screen::Temporary | Screen::MacOs => "↑↓ move   Enter select   Esc back",
+            Screen::Presets | Screen::Temporary | Screen::MacOs => {
+                "↑↓ move   Enter select   Esc back"
+            }
             Screen::Checks | Screen::Log => "Esc back",
         };
         frame.render_widget(Line::from(keys).dim(), help);
@@ -954,6 +998,18 @@ impl App {
             area,
         );
     }
+}
+
+/// What the presets screen offers. The first line picks for the user.
+fn presets() -> [(&'static str, Share); 4] {
+    let pc = Pc::this();
+    let [light, balanced, max] = Preset::ALL.map(|preset| (preset.name(), pc.share(preset)));
+    let best = match pc.best() {
+        Preset::Light => "Best for this PC (Light)",
+        Preset::Balanced => "Best for this PC (Balanced)",
+        Preset::Max => "Best for this PC (Max)",
+    };
+    [(best, pc.share(pc.best())), light, balanced, max]
 }
 
 fn list(title: &str, items: Vec<Line<'static>>) -> List<'static> {
@@ -1271,6 +1327,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("potato-tui-{}", std::process::id()));
         let mut app = app(&dir);
         app.open(Screen::Settings);
+        app.key(KeyCode::Down);
         app.key(KeyCode::Right);
         assert_eq!(Config::load(&dir).unwrap().memory_mb, 9216);
         for _ in 0..20 {
@@ -1345,6 +1402,43 @@ mod tests {
     }
 
     #[test]
+    fn presets_change_memory_and_cores() {
+        let dir = std::env::temp_dir().join(format!("potato-presets-{}", std::process::id()));
+        let mut app = app(&dir);
+        app.vm.config.memory_mb = MIN_MEMORY_MB + 1;
+        app.vm.config.sound = false;
+        app.open(Screen::Settings);
+        assert!(screen(&mut app).contains("now: your own"));
+        app.key(KeyCode::Right);
+        assert!(app.screen == Screen::Settings);
+        for (row, (name, share)) in presets().into_iter().enumerate() {
+            app.key(KeyCode::Enter);
+            let text = screen(&mut app);
+            assert!(text.contains(name) && text.contains("Cancel"), "{text}");
+            app.selected.select(Some(row));
+            app.key(KeyCode::Enter);
+            let text = screen(&mut app);
+            assert!(text.contains(&format!("{name}: {share}")), "{text}");
+            assert!(!text.contains("your own"), "{text}");
+            let config = Config::load(&dir).unwrap();
+            assert_eq!(
+                (config.memory_mb, config.cpu_cores, config.sound),
+                (share.memory_mb, share.cpu_cores, false)
+            );
+        }
+        // Neither Cancel nor Esc changes anything.
+        let before = app.vm.config.clone();
+        for key in [KeyCode::Enter, KeyCode::Esc] {
+            app.key(KeyCode::Enter);
+            app.selected.select(Some(4));
+            app.key(key);
+            assert!(app.screen == Screen::Settings);
+            assert_eq!(app.vm.config, before);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_temporary_mac_starts_after_a_question() {
         let mut app = app(std::path::Path::new("data"));
         app.open(Screen::Settings);
@@ -1387,7 +1481,7 @@ mod tests {
             let shown = start.contains(category) || text.contains(category);
             assert!(shown, "{start}{text}");
         }
-        assert!(start.contains(">   Memory"), "{start}");
+        assert!(start.contains(">   Presets"), "{start}");
         assert!(text.contains(">   Look for updates"), "{text}");
         app.key(KeyCode::Up);
         assert!(screen(&mut app).contains(">   Skip setup"));
