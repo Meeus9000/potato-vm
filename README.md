@@ -13,7 +13,7 @@ A small terminal app, written in Rust, that runs a macOS virtual machine on Wind
 - Download macOS from Apple and install it, wipe it like new, or uninstall it, with or without Potato VM itself
 - Download and set up the bootloader and the graphics files by itself
 - Skip Apple's setup and start with a ready user, if you like
-- Start, shut down and force stop the VM from a menu or with commands
+- Start, pause, shut down and force stop the VM from a menu or with commands
 - Check QEMU, acceleration, memory, disks and free space before starting
 - See live how much of your processor, memory and disk macOS uses
 - Create, restore and delete disk snapshots

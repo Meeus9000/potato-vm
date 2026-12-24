@@ -56,6 +56,7 @@ pub fn delete_files(vm: &Vm) -> Result<Vec<PathBuf>> {
             "screen.ppm",
             "qemu.log",
             "qemu.pid",
+            "paused",
             config::FILE_NAME,
         ]
         .map(|name| vm.home.join(name)),
@@ -240,6 +241,7 @@ mod tests {
             "graphics/qemu/qemu.exe",
             "qemu.log",
             "qemu.pid",
+            "paused",
         ] {
             fs::write(home.join(file), b"QFI").unwrap();
         }

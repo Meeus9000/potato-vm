@@ -39,8 +39,9 @@ use ratatui::{
     widgets::{Block, Clear, List, ListState, Paragraph, Wrap},
 };
 
-const MENU: [&str; 13] = [
+const MENU: [&str; 14] = [
     "Start",
+    PAUSE,
     "Shut down",
     "Force stop",
     "Full screen",
@@ -55,6 +56,7 @@ const MENU: [&str; 13] = [
     UPDATE,
 ];
 const UPDATE: &str = "Update";
+const PAUSE: &str = "Pause";
 /// The settings screen, by category.
 const SETTINGS: [(&str, &[Setting]); 8] = [
     (
@@ -224,6 +226,8 @@ enum Screen {
 #[derive(Clone)]
 enum Task {
     Start,
+    Pause,
+    Resume,
     ShutDown,
     ForceStop,
     FullScreen,
@@ -565,41 +569,43 @@ impl App {
     fn choose(&mut self) {
         match self.selected.selected() {
             Some(0) => self.spawn(Task::Start),
-            Some(1) => self.spawn(Task::ShutDown),
-            Some(2) => {
+            Some(1) if self.status == Ok(Status::Paused) => self.spawn(Task::Resume),
+            Some(1) => self.spawn(Task::Pause),
+            Some(2) => self.spawn(Task::ShutDown),
+            Some(3) => {
                 self.dialog = Some(Dialog::Confirm {
                     question: "Turn the VM off now? Unsaved work is lost.".into(),
                     task: Task::ForceStop,
                 });
             }
-            Some(3) => self.spawn(Task::FullScreen),
-            Some(4) => {
+            Some(4) => self.spawn(Task::FullScreen),
+            Some(5) => {
                 self.open(Screen::Capture);
                 self.count_screens();
             }
-            Some(5) => {
+            Some(6) => {
                 self.open(Screen::Usb);
                 self.spawn(Task::ListUsb);
             }
-            Some(6) => {
+            Some(7) => {
                 self.open(Screen::Snapshots);
                 self.snapshots.clear();
                 self.spawn(Task::ListSnapshots);
             }
-            Some(7) => self.spawn(Task::MeasureSpace),
-            Some(8) => self.open(Screen::Settings),
-            Some(9) => self.open(Screen::MacOs),
-            Some(10) => {
+            Some(8) => self.spawn(Task::MeasureSpace),
+            Some(9) => self.open(Screen::Settings),
+            Some(10) => self.open(Screen::MacOs),
+            Some(11) => {
                 self.open(Screen::Checks);
                 self.checks.clear();
                 self.spawn(Task::Check);
             }
-            Some(11) => {
+            Some(12) => {
                 self.open(Screen::Log);
                 let temporary = temporary::running(&self.vm);
                 self.log = temporary.as_ref().unwrap_or(&self.vm).log_tail(200);
             }
-            Some(12) => self.spawn(Task::Update),
+            Some(13) => self.spawn(Task::Update),
             _ => {}
         }
     }
@@ -1020,6 +1026,7 @@ impl App {
                 Span::from(item),
                 Span::from(format!("   version {version} is ready")).green(),
             ]),
+            _ if item == PAUSE && self.status == Ok(Status::Paused) => Line::from("Resume"),
             _ => Line::from(item),
         }
     }
@@ -1027,6 +1034,7 @@ impl App {
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
         let (color, status) = match &self.status {
             Ok(Status::Running) => (Color::Green, "Running".to_owned()),
+            Ok(Status::Paused) => (Color::Yellow, "Paused".to_owned()),
             Ok(Status::Stopped) => (Color::DarkGray, "Stopped".to_owned()),
             Ok(other) => (Color::Yellow, other.to_string()),
             Err(_) => (Color::Red, "Not responding".to_owned()),
@@ -1133,6 +1141,17 @@ fn perform(vm: &Vm, task: Task, sender: &Sender<Update>) -> Result<String> {
     let message = match task {
         Task::Start => {
             return crate::start(vm);
+        }
+        Task::Pause => {
+            vm.pause()?;
+            // Before the message, which a new status would clear.
+            let _ = sender.send(Update::Status(Ok(Status::Paused)));
+            return Ok(crate::PAUSED.into());
+        }
+        Task::Resume => {
+            vm.resume()?;
+            let _ = sender.send(Update::Status(Ok(Status::Running)));
+            return Ok(crate::RESUMED.into());
         }
         Task::ShutDown => {
             vm.shut_down()?;
@@ -1303,9 +1322,23 @@ mod tests {
     }
 
     #[test]
+    fn pause_turns_into_resume() {
+        let mut app = app(std::path::Path::new("data"));
+        app.selected.select(Some(1));
+        app.apply(Update::Status(Ok(Status::Running)));
+        assert!(screen(&mut app).contains("> Pause"));
+        app.apply(Update::Status(Ok(Status::Paused)));
+        let text = screen(&mut app);
+        assert!(
+            text.contains("> Resume") && text.contains("● Paused"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn force_stop_asks_first() {
         let mut app = app(std::path::Path::new("data"));
-        app.selected.select(Some(2));
+        app.selected.select(Some(3));
         app.key(KeyCode::Enter);
         assert!(!app.busy);
         assert!(screen(&mut app).contains("Unsaved work is lost"));
@@ -1323,7 +1356,7 @@ mod tests {
             ("Already installed", "DELETES"),
         ] {
             app.open(Screen::Menu);
-            app.selected.select(Some(9));
+            app.selected.select(Some(10));
             app.key(KeyCode::Enter);
             let text = screen(&mut app);
             assert!(text.contains(title) && text.contains("Cancel"), "{text}");
@@ -1350,7 +1383,7 @@ mod tests {
     #[test]
     fn freeing_space_asks_first_and_keeps_the_menu_open() {
         let mut app = app(std::path::Path::new("data"));
-        app.selected.select(Some(7));
+        app.selected.select(Some(8));
         assert!(screen(&mut app).contains("> Free up space"));
         app.apply(Update::Question("Free it up?".into(), Task::FreeSpace));
         assert!(screen(&mut app).contains("Free it up?"));
@@ -1542,7 +1575,7 @@ mod tests {
         let before = app.vm.config.clone();
         for key in [KeyCode::Enter, KeyCode::Esc] {
             app.key(KeyCode::Enter);
-            app.selected.select(Some(4));
+            app.selected.select(Some(5));
             app.key(key);
             assert!(app.screen == Screen::Settings);
             assert_eq!(app.vm.config, before);
@@ -1553,7 +1586,7 @@ mod tests {
     #[test]
     fn captures_the_chosen_screen() {
         let mut app = app(std::path::Path::new("data"));
-        app.selected.select(Some(4));
+        app.selected.select(Some(5));
         app.key(KeyCode::Enter);
         assert!(app.screen == Screen::Capture);
         let text = screen(&mut app);

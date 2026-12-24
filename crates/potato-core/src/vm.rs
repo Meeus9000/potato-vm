@@ -44,7 +44,8 @@ const WINDOW_POLL: Duration = Duration::from_millis(50);
 pub enum Status {
     Stopped,
     Running,
-    /// Paused, shutting down or another state that QEMU reports.
+    Paused,
+    /// Shutting down or another state that QEMU reports.
     Other(String),
 }
 
@@ -53,6 +54,7 @@ impl std::fmt::Display for Status {
         f.write_str(match self {
             Self::Stopped => "Stopped",
             Self::Running => "Running",
+            Self::Paused => "Paused",
             Self::Other(state) => state,
         })
     }
@@ -222,6 +224,11 @@ impl Vm {
         self.home.join("qemu.pid")
     }
 
+    /// Exists while macOS is paused, so its window can say so.
+    fn paused_file(&self) -> PathBuf {
+        self.home.join("paused")
+    }
+
     pub(crate) fn firmware_vars(&self) -> PathBuf {
         self.home.join(&self.config.firmware_vars)
     }
@@ -241,6 +248,7 @@ impl Vm {
         let reply = qmp.execute("query-status")?;
         Ok(match reply["status"].as_str() {
             Some("running") => Status::Running,
+            Some("paused") => Status::Paused,
             state => Status::Other(state.unwrap_or("unknown").into()),
         })
     }
@@ -278,8 +286,10 @@ impl Vm {
         let with_script = installer.is_some();
         let installing = installer.as_ref().is_some_and(|it| it.recovery.is_some());
         let built_in_recovery = with_script && !installing;
-        if self.status()? != Status::Stopped {
-            bail!("the VM is already running");
+        match self.status()? {
+            Status::Stopped => {}
+            Status::Paused => bail!("macOS is paused; choose Resume"),
+            _ => bail!("the VM is already running"),
         }
         if let Some(problem) = check::run(self)
             .into_iter()
@@ -307,6 +317,7 @@ impl Vm {
         self.prepare_firmware()?;
         // Left behind when QEMU was killed; its number may be another program's now.
         let _ = fs::remove_file(self.process_file());
+        let _ = fs::remove_file(self.paused_file());
         let log = File::create(self.log()).context("cannot create the log file")?;
         let mut command = Command::new(program);
         command
@@ -428,8 +439,13 @@ impl Vm {
         while seen.elapsed() < WINDOW_TIMEOUT {
             let mut windows = Window::all_of_process(process);
             if self.config.clean_start {
+                let title = if self.paused_file().exists() {
+                    format!("{} (paused)", self.config.name)
+                } else {
+                    self.config.name.clone()
+                };
                 for window in &windows {
-                    window.set_title(&self.config.name);
+                    window.set_title(&title);
                 }
             }
             if !windows.is_empty() {
@@ -488,10 +504,49 @@ impl Vm {
         }
     }
 
+    /// Freezes macOS as it is, so it uses no processor time. It keeps its memory.
+    pub fn pause(&self) -> Result<()> {
+        match self.status()? {
+            Status::Running => {
+                self.connect()?.execute("stop")?;
+                // The title is only a hint, so the pause counts without it too.
+                let _ = File::create(self.paused_file());
+                Ok(())
+            }
+            Status::Paused => bail!("macOS is already paused"),
+            Status::Stopped => bail!("the VM is not running"),
+            Status::Other(state) => bail!("macOS cannot pause now ({state})"),
+        }
+    }
+
+    /// Lets macOS go on after [`Vm::pause`].
+    pub fn resume(&self) -> Result<()> {
+        match self.status()? {
+            Status::Paused => {
+                let mut qmp = self.connect()?;
+                self.go_on(&mut qmp)?;
+                // After a long pause, macOS thinks that nobody uses it and turns
+                // its screen off. This key does nothing else.
+                qmp.press(&["shift"])
+            }
+            Status::Stopped => bail!("the VM is not running"),
+            _ => bail!("macOS is not paused"),
+        }
+    }
+
+    /// Does nothing to a macOS that is not paused.
+    fn go_on(&self, qmp: &mut Qmp) -> Result<()> {
+        qmp.execute("cont")?;
+        let _ = fs::remove_file(self.paused_file());
+        Ok(())
+    }
+
     /// Asks macOS to quit all apps and shut down. Apps can ask to save first.
     pub fn shut_down(&self) -> Result<()> {
         // macOS ignores QEMU's power button, but not its own shortcut.
         let mut qmp = self.connect()?;
+        // A paused macOS would miss it.
+        self.go_on(&mut qmp)?;
         // An open menu would swallow the shortcut, so close it first.
         qmp.press(&["esc"])?;
         thread::sleep(MENU_CLOSES);

@@ -1,7 +1,7 @@
 //! Takes pictures of a window with Windows Graphics Capture. This also works
 //! while other windows cover it.
 
-use std::{path::Path, thread, time::Duration};
+use std::{path::Path, sync::Once, thread, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::{
@@ -27,7 +27,7 @@ use windows::{
             },
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage},
             WinRT::{
                 Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
                 Graphics::Capture::IGraphicsCaptureItemInterop,
@@ -51,6 +51,14 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// Prepares a thread for the calls in this module. Sizes are real pixels then,
 /// also when Windows makes everything larger.
 pub fn prepare_thread() -> Result<()> {
+    // Windows removes its own code when the last such thread ends. Its picture
+    // threads can still run then, which crashes the program. So this keeps the
+    // code until the program ends.
+    static KEEP: Once = Once::new();
+    // SAFETY: the call has no requirements, and is never taken back.
+    KEEP.call_once(|| unsafe {
+        let _ = CoIncrementMTAUsage();
+    });
     // SAFETY: both calls only change this thread, which is ours.
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

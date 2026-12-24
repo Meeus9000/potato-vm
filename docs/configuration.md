@@ -142,6 +142,12 @@ The panel next to the menu shows what macOS uses of this PC, once a second. It n
 - **Memory** is the part of this PC's memory that the VM takes. It soon reaches the amount in your settings, because macOS uses free memory to be faster, and goes a little above it, because the graphics card needs some too. Windows gets it back when macOS shuts down.
 - **Read** and **Write** show how fast the VM reads and writes files on this PC.
 
+## Pause
+
+**Pause** in the menu freezes macOS as it is, for example while you play a game on this PC. macOS then uses no processor time, but it keeps its memory. **Resume** lets it go on where it was. The title of the macOS window says when it is paused.
+
+Downloads and calls in macOS can break off during a long pause. A pause is not saved: if you turn off the PC, unsaved work in macOS is lost.
+
 ## Screenshots and videos
 
 **Screenshot or video** in the menu saves what macOS shows, without the frame of its window:
@@ -313,6 +319,8 @@ All ports accept connections only from the same PC. Any program running on that 
 | `potato start` | Start the VM |
 | `potato temporary` | Start a new Mac that deletes itself when you close it |
 | `potato temporary --manual` | The same, with Apple's normal setup |
+| `potato pause` | Freeze macOS, so it uses no processor time |
+| `potato resume` | Let a paused macOS go on |
 | `potato stop` | Ask macOS to shut down |
 | `potato stop --force` | Turn the VM off at once |
 | `potato fullscreen` | Switch the macOS window to full screen or back |

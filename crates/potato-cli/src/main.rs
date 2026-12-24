@@ -88,6 +88,10 @@ enum Action {
         #[arg(long)]
         manual: bool,
     },
+    /// Freeze macOS as it is, so it uses no processor time
+    Pause,
+    /// Let a paused macOS go on
+    Resume,
     /// Ask macOS to shut down
     Stop {
         /// Turn the VM off at once; unsaved work is lost
@@ -204,6 +208,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+const PAUSED: &str = "macOS is paused. It keeps its memory. Choose Resume to go on.";
+const RESUMED: &str = "macOS goes on where it was.";
 const INPUT: &str = "keyboards and mice stay in Windows; macOS gets their input anyway";
 
 fn print(text: String) {
@@ -475,6 +481,14 @@ fn run(vm: &mut Vm, action: Action) -> Result<()> {
         Action::Watch => vm.watch()?,
         Action::Temporary { manual } => {
             println!("{}", temporary::start(vm, !manual, &print)?);
+        }
+        Action::Pause => {
+            vm.pause()?;
+            println!("macOS is paused. It keeps its memory. To go on: potato resume");
+        }
+        Action::Resume => {
+            vm.resume()?;
+            println!("{RESUMED}");
         }
         Action::Stop { force: true } => {
             vm.force_stop()?;
